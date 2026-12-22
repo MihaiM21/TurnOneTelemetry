@@ -5,12 +5,13 @@ else
 PY := .venv/bin/python
 endif
 
-.PHONY: help install test test-unit test-integration test-fast test-cov lint clean build run deploy deploy-dev backup backup-list backup-verify restore
+.PHONY: help install lock lock-upgrade test test-unit test-integration test-fast test-cov lint clean build run deploy deploy-dev backup backup-list backup-verify restore
 
 help:
 	@echo "F1 Telemetry API - Available Commands"
 	@echo ""
 	@echo "  make install    Install dependencies"
+	@echo "  make lock       Pin new dependencies (needs uv); lock-upgrade updates all"
 	@echo "  make test       Run all tests (with coverage gate)"
 	@echo "  make test-unit  Unit tests only, no coverage gate"
 	@echo "  make test-integration  Integration tests only"
@@ -26,8 +27,20 @@ help:
 
 install:
 	pip install --upgrade pip
-	pip install -r requirements.txt
-	pip install -e ".[dev]"
+	pip install -r requirements.txt -c constraints.txt
+	pip install -e ".[dev]" -c constraints.txt
+
+# Exact versions for every dependency, used by Docker, CI and `make install`.
+# `make lock` after adding or removing a dependency keeps the other versions as they are;
+# `make lock-upgrade` moves everything to the newest release (run the tests afterwards).
+LOCK = uv pip compile requirements.txt pyproject.toml --extra dev --universal --python-version 3.10 \
+	--custom-compile-command "make lock" -q -o constraints.txt
+
+lock:
+	$(LOCK)
+
+lock-upgrade:
+	$(LOCK) --upgrade
 
 test:
 	$(PY) -m pytest tests/ -v

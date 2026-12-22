@@ -33,7 +33,7 @@ jobs:
       - name: Install linting dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install flake8 pylint black isort mypy
+          pip install -c constraints.txt flake8 pylint black isort mypy
 
       # HARD GATE. Syntax errors, undefined names and broken f-strings are
       # always real bugs, never style opinions. An F821 shipped to production
@@ -80,7 +80,10 @@ jobs:
             src/services/circuit_derivation.py \
             src/ingestion/circuits_store.py \
             src/ingestion/circuits_loader.py \
+            src/ingestion/openf1_client.py \
+            src/ingestion/openf1_streams.py \
             src/repositories/circuit_layouts.py \
+            src/repositories/season_calendars.py \
             src/api/routers/admin_circuits.py \
             src/api/routers/admin_social.py \
             src/workers/social_pack.py \
@@ -137,7 +140,7 @@ jobs:
       - name: Install security tools
         run: |
           python -m pip install --upgrade pip
-          pip install bandit safety
+          pip install -c constraints.txt bandit safety
 
       # HARD GATE at high severity + high confidence. The repo is currently
       # clean at this level; a regression here means something like the
@@ -152,7 +155,7 @@ jobs:
 
       - name: Check dependencies for vulnerabilities
         run: |
-          pip install -r requirements.txt
+          pip install -r requirements.txt -c constraints.txt
           safety check --json
         continue-on-error: true
 
@@ -160,6 +163,8 @@ jobs:
   test:
     name: Test Suite
     runs-on: ubuntu-latest
+    # The suite takes ~6 minutes; without a limit a hung test holds the job for 6 hours.
+    timeout-minutes: 20
     strategy:
       matrix:
         python-version: ['3.10', '3.11', '3.12']
@@ -177,8 +182,8 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -e ".[dev]"
+          pip install -r requirements.txt -c constraints.txt
+          pip install -e ".[dev]" -c constraints.txt
 
       - name: Run tests with coverage
         run: |
@@ -343,7 +348,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt -c constraints.txt
 
       - name: Validate server startup
         run: |

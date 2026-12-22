@@ -158,6 +158,8 @@ python_classes = "Test*"
 python_functions = "test_*"
 addopts = "-v --strict-markers --cov=src --cov-report=term-missing --cov-report=xml --cov-fail-under=53 --ignore=tests/old --ignore=tests/_legacy"
 asyncio_mode = "auto"
+# A test still running after this many seconds dumps every thread's stack into the log.
+faulthandler_timeout = 120
 markers = [
     "integration: end-to-end via FastAPI TestClient",
     "unit: pure unit test, no external deps",
