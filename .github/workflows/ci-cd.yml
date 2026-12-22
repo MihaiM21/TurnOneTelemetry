@@ -162,6 +162,8 @@ jobs:
   test:
     name: Test Suite
     runs-on: ubuntu-latest
+    # The suite takes ~6 minutes; without a limit a hung test holds the job for 6 hours.
+    timeout-minutes: 20
     strategy:
       matrix:
         python-version: ['3.10', '3.11', '3.12']
