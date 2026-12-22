@@ -1,6 +1,9 @@
 # Runtime dependencies. Keep in sync with [project.dependencies] in
 # pyproject.toml -- `make install` installs BOTH, so a divergence makes pip
 # resolve the union non-deterministically.
+#
+# This file says what we need; constraints.txt says the exact version that gets
+# installed. After changing anything here or in pyproject.toml, run `make lock`.
 
 # --- Web framework ---------------------------------------------------------
 fastapi>=0.115.0

@@ -22,9 +22,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Upgrade pip + compile wheels for all dependencies (including transitive)
-COPY requirements.txt .
+# at the exact versions in constraints.txt, the ones CI tested.
+COPY requirements.txt constraints.txt ./
 RUN pip install --upgrade pip && \
-    pip wheel --no-cache-dir --wheel-dir=/wheels -r requirements.txt
+    pip wheel --no-cache-dir --wheel-dir=/wheels -r requirements.txt -c constraints.txt
 
 # ── Stage 2: runtime ──────────────────────────────────────
 FROM python:${PYTHON_VERSION}-slim-bookworm AS runtime
