@@ -180,7 +180,7 @@ def test_gp_id_codes_are_unchanged_for_stored_documents(name, expected):
 
 # --------------------------------------------------------------------------- committed snapshots
 
-SNAPSHOT_YEARS = range(2018, 2026)
+SNAPSHOT_YEARS = range(2018, 2027)
 
 
 @pytest.mark.parametrize("year", SNAPSHOT_YEARS)

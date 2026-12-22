@@ -95,6 +95,10 @@ _INDEX_TTL_PAST_SECONDS = 86400
 # An index rebuilt from OpenF1 is re-checked against livetiming this often, so a
 # restored token takes over again quickly.
 _INDEX_TTL_FALLBACK_SECONDS = 300
+# With every source down one lookup costs ~20 s of OpenF1 retries, and a client listing a
+# season asks once per event. Remember the failure briefly instead of repeating it.
+_INDEX_FAILURES: dict = {}
+_INDEX_TTL_FAILURE_SECONDS = 60
 
 
 def openf1_fallback_enabled() -> bool:
@@ -125,6 +129,7 @@ def load_from_openf1(url: str, original: LivetimingAccessError) -> Any:
 def clear_index_cache() -> None:
     with _INDEX_CACHE_LOCK:
         _INDEX_CACHE.clear()
+        _INDEX_FAILURES.clear()
 
 
 class F1StaticClient:
@@ -269,17 +274,26 @@ class F1StaticClient:
         cache_key = (self.BASE_URL, int(year))
         with _INDEX_CACHE_LOCK:
             hit = _INDEX_CACHE.get(cache_key)
+            failed = _INDEX_FAILURES.get(cache_key)
         if hit is not None and hit[0] > time.time():
             return hit[1]
+        if failed is not None and failed[0] > time.time():
+            raise failed[1].with_traceback(None)
 
         try:
-            index = self._fetch_season_index_uncached(year)
-            ttl = _INDEX_TTL_PAST_SECONDS if int(year) < time.gmtime().tm_year else _INDEX_TTL_CURRENT_SECONDS
-        except LivetimingAccessError as exc:
-            index = self._season_index_from_openf1(year, exc)
-            ttl = _INDEX_TTL_FALLBACK_SECONDS
+            try:
+                index = self._fetch_season_index_uncached(year)
+                ttl = _INDEX_TTL_PAST_SECONDS if int(year) < time.gmtime().tm_year else _INDEX_TTL_CURRENT_SECONDS
+            except LivetimingAccessError as exc:
+                index = self._season_index_from_openf1(year, exc)
+                ttl = _INDEX_TTL_FALLBACK_SECONDS
+        except UpstreamUnavailableError as exc:
+            with _INDEX_CACHE_LOCK:
+                _INDEX_FAILURES[cache_key] = (time.time() + _INDEX_TTL_FAILURE_SECONDS, exc)
+            raise
         with _INDEX_CACHE_LOCK:
             _INDEX_CACHE[cache_key] = (time.time() + ttl, index)
+            _INDEX_FAILURES.pop(cache_key, None)
         return index
 
     @staticmethod

@@ -188,6 +188,8 @@ def adapt_livetiming_index(index: dict) -> list[dict]:
                 "startDate": s.get("StartDate", ""),
                 "endDate": s.get("EndDate", ""),
                 "path": s.get("Path"),
+                "key": s.get("Key"),
+                "number": s.get("Number"),
             })
         events.append({
             "grandPrix": name,
@@ -584,17 +586,21 @@ def _encode(value: Any) -> Any:
     raise TypeError(f"not serializable: {type(value)}")
 
 
-def dump_snapshot(year: int, events: list[dict]) -> str:
-    os.makedirs(SNAPSHOT_DIR, exist_ok=True)
-    path = snapshot_path(year)
+def to_payload(year: int, events: list[dict]) -> dict:
+    """A calendar as plain JSON types, for the committed snapshots and the MongoDB copy."""
     # Runtime status (completed / scheduled) is computed on load; only "cancelled" is a stored fact.
     stored = [
         {k: v for k, v in e.items() if k != "status" or e["status"] == STATUS_CANCELLED}
         for e in events
     ]
-    payload = {"year": int(year), "events": stored}
+    return json.loads(json.dumps({"year": int(year), "events": stored}, default=_encode))
+
+
+def dump_snapshot(year: int, events: list[dict]) -> str:
+    os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+    path = snapshot_path(year)
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, default=_encode, ensure_ascii=False, indent=1)
+        json.dump(to_payload(year, events), fh, ensure_ascii=False, indent=1)
         fh.write("\n")
     return path
 
@@ -605,6 +611,11 @@ def load_snapshot(year: int) -> Optional[list[dict]]:
             payload = json.load(fh)
     except FileNotFoundError:
         return None
+    return from_payload(payload)
+
+
+def from_payload(payload: dict) -> list[dict]:
+    """Inverse of :func:`to_payload`."""
     events = payload.get("events") or []
     for e in events:
         e.setdefault("status", STATUS_SCHEDULED)
