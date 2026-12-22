@@ -13,6 +13,7 @@ from src.core.exceptions import (
 from src.core.logging import get_logger
 from src.domain.data.seasons import f1_2025_races_data, f1_2026_races_data
 from src.ingestion import calendar as cal
+from src.repositories import season_calendars
 
 logger = get_logger(__name__)
 
@@ -23,8 +24,8 @@ _MIN_LIVETIMING_YEAR = 2018
 _CURATED = {2025: f1_2025_races_data, 2026: f1_2026_races_data}
 
 # Bounded TTL cache for built calendars. A calendar built while livetiming was
-# unreachable (curated-only) gets a short TTL so one transient failure cannot pin
-# an un-enriched schedule for an hour.
+# unreachable (last known or curated-only) gets a short TTL so one transient
+# failure cannot pin an outdated schedule for an hour.
 _CALENDAR_CACHE_MAX = 20
 _CALENDAR_CACHE_TTL_SECONDS = 3600
 _CALENDAR_DEGRADED_TTL_SECONDS = 60
@@ -87,19 +88,54 @@ def fetch_livetiming_index(year: int) -> dict:
         ) from exc
 
 
+def _current_year() -> int:
+    return datetime.now(timezone.utc).year
+
+
+def _last_known_calendar(year: int) -> Optional[list[dict]]:
+    """The last schedule built from a live source: the stored copy, else the committed snapshot."""
+    return season_calendars.load_calendar(year) or cal.load_snapshot(year)
+
+
 def _build_live_calendar(year: int) -> tuple[list[dict], bool]:
-    """Build the calendar from live inputs. Returns ``(events, degraded)``."""
+    """Build the calendar from live inputs. Returns ``(events, degraded)``.
+
+    A source that fails, or answers without a single meeting, must not take away a
+    schedule we already had: the last known one is served instead. The curated list is
+    only the last resort, because it carries no meeting keys and a client needs those to
+    ask for an event's sessions.
+    """
     curated_raw = _CURATED.get(year)
     curated = cal.adapt_curated(curated_raw, cal.load_overrides()) if curated_raw else None
-    live: Optional[list[dict]] = None
+    live: list[dict] = []
+    failure: Optional[Exception] = None
     try:
         live = cal.adapt_livetiming_index(fetch_livetiming_index(year))
     except (SessionNotFoundError, DataNotAvailableError, UpstreamUnavailableError) as exc:
-        if curated is None:
-            raise
-        logger.warning("Calendar %s built from the curated schedule only: %s", year, exc)
-    events = cal.build_calendar(year, live=live, curated=curated)
-    return events, live is None
+        failure = exc
+
+    if live:
+        events = cal.build_calendar(year, live=live, curated=curated)
+        season_calendars.store_calendar(year, events)
+        return events, False
+
+    known = _last_known_calendar(year)
+    if known:
+        logger.warning("Calendar %s: serving the last known schedule (%s)", year, failure or "empty index")
+        return known, True
+    if curated is None and isinstance(failure, UpstreamUnavailableError):
+        logger.error("Calendar %s: no source and no saved copy: %s", year, failure)
+        # The upstream reason names proxies and settings; callers get a sentence they can act on.
+        raise UpstreamUnavailableError(
+            source=failure.source,
+            reason=f"The {year} season schedule cannot be loaded: its source is unavailable "
+                   "and there is no saved copy. Try again later.",
+        ) from failure
+    if curated is None and failure is not None:
+        raise failure
+    if failure is not None:
+        logger.warning("Calendar %s built from the curated schedule only: %s", year, failure)
+    return cal.build_calendar(year, live=live, curated=curated), failure is not None
 
 
 def _calendar(year: int) -> list[dict]:
@@ -109,7 +145,7 @@ def _calendar(year: int) -> list[dict]:
 
     events: Optional[list[dict]] = None
     degraded = False
-    if year < datetime.now(timezone.utc).year:
+    if year < _current_year():
         events = cal.load_snapshot(year)
     if events is None:
         events, degraded = _build_live_calendar(year)

@@ -145,11 +145,16 @@ def _clear_season_event_caches():
     this surface as a confusing "passes alone, fails in the suite" bug.
     """
     from src.ingestion import reference, static_client
+    from src.repositories import season_calendars
 
     def _clear():
         with reference._CALENDAR_CACHE._lock:
             reference._CALENDAR_CACHE._store.clear()
         static_client.clear_index_cache()
+        # The last-known schedules (mongomock here) outlive a test the same way.
+        stored = season_calendars._collection()
+        assert isinstance(stored, mongomock.Collection), "refusing to clear a real database"
+        stored.delete_many({})
 
     _clear()
     yield

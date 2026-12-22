@@ -5,7 +5,12 @@ from fastapi.responses import FileResponse
 from fastapi.concurrency import run_in_threadpool
 import requests
 
-from src.api.schemas.common import ANALYSIS_ERROR_RESPONSES, COMMON_ERROR_RESPONSES, ErrorEnvelope
+from src.api.schemas.common import (
+    ANALYSIS_ERROR_RESPONSES,
+    COMMON_ERROR_RESPONSES,
+    ErrorEnvelope,
+    UpstreamUnavailableEnvelope,
+)
 from src.api.schemas.seasonal import (
     EventSessionsResponse,
     SeasonDriverRadarResponse,
@@ -14,7 +19,7 @@ from src.api.schemas.seasonal import (
     SeasonFormResponse,
     TeammateBattleResponse,
 )
-from src.core.exceptions import SessionNotFoundError, T1APIError
+from src.core.exceptions import SessionNotFoundError, T1APIError, UpstreamUnavailableError
 from src.core.logging import get_logger
 from src.core.security.api_keys import verify_api_key
 from src.core.security.rate_limiting import apply_tiered_limit
@@ -63,7 +68,10 @@ def _track(event_name, *args):
         **COMMON_ERROR_RESPONSES,
         200: {"model": SeasonEventsResponse, "description": "All meetings for the season."},
         404: {"model": ErrorEnvelope, "description": "Season data not found on official F1 servers."},
-        502: {"model": ErrorEnvelope, "description": "Error communicating with F1 servers."},
+        503: {
+            "model": UpstreamUnavailableEnvelope,
+            "description": "The schedule's source is down and there is no saved copy. Honour `Retry-After`.",
+        },
     },
 )
 @apply_tiered_limit("standard")
@@ -77,7 +85,7 @@ async def get_season_events(
     (the number V1/FastF1 use), and events that were cancelled or replaced
     (`status: "cancelled"`, no round). Built from the livetiming index, the
     curated schedule and the championship schedule; see `GET /seasons/{year}/events/{event}`
-    to resolve one event.
+    to resolve one event. While the source is down the last known schedule is served.
     """
     try:
         logger.info(f"Fetching calendar for season {year}")
@@ -145,6 +153,10 @@ async def get_season_event(
                            "or the event was cancelled / is not yet listed by livetiming.",
         },
         502: {"model": ErrorEnvelope, "description": "Error communicating with F1 servers."},
+        503: {
+            "model": UpstreamUnavailableEnvelope,
+            "description": "The schedule's source is down and there is no saved copy. Honour `Retry-After`.",
+        },
     },
 )
 @apply_tiered_limit("standard")
@@ -157,7 +169,9 @@ async def get_event_sessions(
     """
     Get a list of all available sessions for a specific event in a season.
     `event_name` is resolved like every other `gp` input: official round, livetiming
-    meeting key, or a name / alias (`Italian Grand Prix`, `Monza`, `Italy`).
+    meeting key, or a name / alias (`Italian Grand Prix`, `Monza`, `Italy`). While the
+    source is down the last known schedule is served; a session's `key` and `number` can
+    then be null.
     """
     from src.ingestion.event_resolver import resolve_event
 
@@ -173,7 +187,11 @@ async def get_event_sessions(
             )
 
         # We need the full season index to find the event and its sessions
-        season_index = await run_in_threadpool(client.fetch_season_index, year)
+        try:
+            season_index = await run_in_threadpool(client.fetch_season_index, year)
+        except (SessionNotFoundError, UpstreamUnavailableError) as exc:
+            logger.warning("Sessions for %s (%s): using the saved schedule: %s", event_name, year, exc)
+            season_index = {}
 
         # The meeting is selected by key -- never by array position or name substring.
         event_data = next(
@@ -181,10 +199,31 @@ async def get_event_sessions(
         )
 
         if not event_data:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Event matching '{event_name}' not found in the {year} season.",
-            )
+            # The event was resolved from the season calendar, which carries its sessions too.
+            events = await run_in_threadpool(get_season_calendar, year)
+            event = next((e for e in events if e.get("key") == info.key), None)
+            if not event or not event.get("sessions"):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Event matching '{event_name}' not found in the {year} season.",
+                )
+            return {
+                "year": year,
+                "event_name": event.get("grandPrix"),
+                "event_key": info.key,
+                "sessions": [
+                    {
+                        "name": s.get("name"),
+                        "type": s.get("type"),
+                        "number": s.get("number"),
+                        "start_date": s.get("startDate"),
+                        "end_date": s.get("endDate"),
+                        "path": s.get("path"),
+                        "key": s.get("key"),
+                    }
+                    for s in event["sessions"]
+                ],
+            }
 
         sessions_data = event_data.get('Sessions', [])
 
