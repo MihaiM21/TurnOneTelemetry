@@ -400,14 +400,12 @@ class RequestTracingMiddleware(BaseHTTPMiddleware):
             response = await call_next(request)
             status_code = response.status_code
             
-            # Track request size
-            if hasattr(request, 'body'):
-                try:
-                    body = await request.body()
-                    REQUEST_SIZE.labels(method=method, endpoint=path).observe(len(body))
-                except Exception as e:
-                    logger.debug(f"Could not record request size: {e}")
-            
+            # Track request size from the header. Never read the body here: the response has
+            # started and a download is already listening on the same channel, so both wait forever.
+            if "transfer-encoding" not in request.headers:
+                length = request.headers.get("content-length", "0")
+                REQUEST_SIZE.labels(method=method, endpoint=path).observe(int(length) if length.isdecimal() else 0)
+
             return response
             
         except Exception as exc:
