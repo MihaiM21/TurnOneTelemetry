@@ -2,6 +2,31 @@
 
 <!-- version list -->
 
+## v1.9.0 (2026-12-22)
+
+### Bug Fixes
+
+- Calendar
+  ([`457010a`](https://github.com/MihaiM21/TurnOneTelemetry/commit/457010a38339483d28f104b1cd6c08b000218f0b))
+
+- File downloads no longer hang behind the tracing middleware
+  ([`8c22e20`](https://github.com/MihaiM21/TurnOneTelemetry/commit/8c22e20e8199af2c0e78b45c5a5ed676b4c863a3))
+
+- Parse OpenF1 timestamps on Python 3.10
+  ([`0ba8136`](https://github.com/MihaiM21/TurnOneTelemetry/commit/0ba8136c1993b1e3ff4ea68a077af0e2094c4936))
+
+- Serve the last known season schedule when its source is down
+  ([`f69a3c6`](https://github.com/MihaiM21/TurnOneTelemetry/commit/f69a3c6ad44bc819a34ae67fcc7b836033d6e818))
+
+### Features
+
+- F1-proxy worker with F1 TV token for the livetiming archive
+  ([`d9369ed`](https://github.com/MihaiM21/TurnOneTelemetry/commit/d9369ed87ad40da3e70a9ce2f80581718b018293))
+
+- OpenF1 fallback when the livetiming archive is locked
+  ([`d8acd6e`](https://github.com/MihaiM21/TurnOneTelemetry/commit/d8acd6e5b519ec989a86e2a2374904e0cb71e38a))
+
+
 ## v1.8.0 (2026-10-03)
 
 ### Bug Fixes
