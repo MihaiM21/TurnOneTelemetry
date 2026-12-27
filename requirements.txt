@@ -14,6 +14,7 @@ jinja2>=3.1.0             # admin console templates
 
 # --- F1 data ---------------------------------------------------------------
 fastf1>=3.8.3
+tzdata>=2024.1            # venue time zones; slim images and Windows ship no zone database
 timple>=0.1.8             # timedelta tick formatting (v1 qualifying results)
 
 # --- Analysis & plotting ---------------------------------------------------

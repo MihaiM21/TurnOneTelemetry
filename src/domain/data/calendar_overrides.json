@@ -1,5 +1,5 @@
 {
-  "_comment": "Hand-maintained calendar facts that no upstream feed states. Read by src/ingestion/calendar.py. name_map: curated/alternate GP name -> the name livetiming uses. aliases: extra names that resolve to a GP (keyed by canonical name, all years). gp_codes: explicit gp_id code where the legacy substring rule would collide. years.<Y>.cancelled: events that were scheduled and never held (they keep status=cancelled, round=null). years.<Y>.events.<meeting key>: per-meeting aliases / replacement notes.",
+  "_comment": "Hand-maintained calendar facts that no upstream feed states. Read by src/ingestion/calendar.py. name_map: curated/alternate GP name -> the name livetiming uses. aliases: extra names that resolve to a GP (keyed by canonical name, all years). gp_codes: explicit gp_id code where the legacy substring rule would collide. timezones: livetiming Circuit.Key -> IANA zone, used to correct a weekend's GmtOffset when the clocks change during it. years.<Y>.cancelled: events that were scheduled and never held (they keep status=cancelled, round=null). years.<Y>.events.<meeting key>: per-meeting aliases / replacement notes.",
   "name_map": {
     "USA Grand Prix": "United States Grand Prix",
     "Gran Premio de Barcelona-Catalunya": "Barcelona Grand Prix"
@@ -13,6 +13,16 @@
   },
   "gp_codes": {
     "Barcelona Grand Prix": "BCN"
+  },
+  "timezones": {
+    "2": "Europe/London", "4": "Europe/Budapest", "6": "Europe/Rome", "7": "Europe/Brussels",
+    "9": "America/Chicago", "10": "Australia/Melbourne", "12": "Asia/Kuala_Lumpur", "14": "America/Sao_Paulo",
+    "15": "Europe/Madrid", "19": "Europe/Vienna", "22": "Europe/Monaco", "23": "America/Toronto",
+    "28": "Europe/Paris", "34": "Europe/Berlin", "39": "Europe/Rome", "46": "Asia/Tokyo",
+    "49": "Asia/Shanghai", "55": "Europe/Amsterdam", "59": "Europe/Istanbul", "61": "Asia/Singapore",
+    "63": "Asia/Bahrain", "65": "America/Mexico_City", "70": "Asia/Dubai", "72": "Europe/Berlin",
+    "79": "Europe/Moscow", "144": "Asia/Baku", "147": "Europe/Lisbon", "149": "Asia/Riyadh",
+    "150": "Asia/Qatar", "151": "America/New_York", "152": "America/Los_Angeles", "153": "Europe/Madrid"
   },
   "years": {
     "2020": {

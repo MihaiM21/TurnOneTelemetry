@@ -29,7 +29,7 @@ logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/v2")
 
-from src.ingestion.calendar import public_event
+from src.ingestion.calendar import public_event, session_number
 from src.ingestion.reference import get_season_calendar
 from src.ingestion.static_client import F1StaticClient
 from src.services.analysis.v2.teammate_battle import TeammateBattlePlot, TeammateBattleData
@@ -170,8 +170,8 @@ async def get_event_sessions(
     Get a list of all available sessions for a specific event in a season.
     `event_name` is resolved like every other `gp` input: official round, livetiming
     meeting key, or a name / alias (`Italian Grand Prix`, `Monza`, `Italy`). While the
-    source is down the last known schedule is served; a session's `key` and `number` can
-    then be null.
+    source is down the last known schedule is served; a session's `key` can then be
+    null. `number` is set for practice sessions only.
     """
     from src.ingestion.event_resolver import resolve_event
 
@@ -215,7 +215,7 @@ async def get_event_sessions(
                     {
                         "name": s.get("name"),
                         "type": s.get("type"),
-                        "number": s.get("number"),
+                        "number": session_number(s.get("name"), s.get("number")),
                         "start_date": s.get("startDate"),
                         "end_date": s.get("endDate"),
                         "path": s.get("path"),
@@ -232,7 +232,7 @@ async def get_event_sessions(
             sessions.append({
                 "name": session.get('Name'),
                 "type": session.get('Type'),
-                "number": session.get('Number'),
+                "number": session_number(session.get('Name'), session.get('Number')),
                 "start_date": session.get('StartDate'),
                 "end_date": session.get('EndDate'),
                 "path": session.get('Path'),
