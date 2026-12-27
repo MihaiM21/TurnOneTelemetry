@@ -6,7 +6,7 @@ import matplotlib.pyplot as plt
 from src.services.plotting.canvas import add_legacy_watermark
 from src.services.plotting import output as dirOrg
 from src.services.plotting import theme as setup_theme
-from src.services.plotting.colors import get_driver_color, get_team_color
+from src.services.plotting.colors import driver_api_color
 from src.repositories.plots import store_data_dict_to_mongo, get_plot_data_from_mongo
 from src.ingestion.static_client import F1StaticClient
 from src.services.analysis.v2._helpers import parse_f1_time, get_driver_team_from_list
@@ -140,13 +140,10 @@ def _build_data(y: int, identifier, e: str):
         filtered = [t for t in times if t <= cap]
         if len(filtered) < 3:
             continue
-        color = get_driver_color(tla)
-        if color == "#FFFFFF":
-            color = get_team_color(team, y)
         entry = {
             'driver': tla,
             'team': team,
-            'color': color,
+            'color': driver_api_color(tla, team, y),
             'lap_times_seconds': filtered,
             'lap_count': len(filtered),
         }

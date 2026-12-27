@@ -8,28 +8,33 @@ Payload sections:
   * ``stops``      — every pit stop with the compound on/off and whether the
                      stop happened under a Safety Car / VSC.
   * ``undercuts``  — undercut attempts and their measured time swing. For each
-                     stop by driver A on lap ``L`` we find rivals B who were
-                     within a small cumulative-time gap of A at the end of lap
-                     ``L-1`` and who pitted 1-5 laps *later* (the classic
-                     undercut window). We measure the gap before A's stop and
-                     again after B has completed their pit cycle (both cars on
-                     fresh rubber) and report the swing.
+                     stop by driver A after lap ``L`` we find rivals B who were
+                     a few seconds ahead of A at the end of lap ``L`` and who
+                     pitted 1-5 laps *later* (the classic undercut window). We
+                     measure the gap then, and again once B has completed their
+                     out-lap (both cars have paid for their whole stop), and
+                     report the swing.
   * ``summary``    — fastest stop of the race and per-team average stop time.
   * ``free_changes`` — red-flag / drive-through tyre changes (compound changed
                        with no measured pit-lane time / pit stop increment).
 
 Undercut methodology decisions (documented):
-  * ``gap_before_s`` = A_cumtime(L-1) - B_cumtime(L-1) is signed so a *positive*
-    value means B was ahead (A behind, i.e. A is the attacker chasing).
-  * ``gap_after_s``  = A_cumtime(La) - B_cumtime(La), where ``La`` is the lap
-    after B's out-lap (both on fresh tyres).
+  * Gaps are differences on the race clock (``race_clock_by_lap``: when each car
+    completed the lap), so what happened on lap 1 is in them.
+  * A stop's ``lap`` is the number of laps completed when the car came in, so its
+    in-lap is ``lap + 1`` and its out-lap ``lap + 2``. The pit lane straddles the
+    timing line: only at the end of the out-lap is the whole stop in the clock.
+  * ``gap_before_s`` = A(L) - B(L) is signed so a *positive* value means B was
+    ahead (A behind, i.e. A is the attacker chasing).
+  * ``gap_after_s``  = A(La) - B(La), where ``La`` is B's out-lap.
   * ``gain_s``       = gap_before_s - gap_after_s, signed so *positive means the
     attacker gained* (closed the gap / jumped ahead).
   * ``worked``       = the attacker ends up ahead after both cycles complete
     (gap_after_s <= 0). We use "ends ahead" rather than "gain > 0" so a stop
     that merely closes the gap without passing is not reported as success.
   * Pairs where either stop is under SC/VSC are excluded (cheap stops distort
-    the delta), as are red-flag-adjacent / drive-through cycles.
+    the delta), as are red-flag-adjacent / drive-through cycles, and pairs where
+    the attacker stopped again before ``La``.
 
 Only meaningful for Race / Sprint sessions.
 """
@@ -48,6 +53,7 @@ from src.services.analysis.v2._race_helpers import (
     extract_lap_times,
     extract_pit_stops,
     get_track_status_periods,
+    race_clock_by_lap,
 )
 from src.services.analysis.v2.session_store import SessionDataStore
 from src.services.plotting import canvas as cv
@@ -65,7 +71,7 @@ _SLOW_STATUSES = {"SC", "VSC"}
 
 # Undercut window: a rival must pit this many laps *after* the attacker.
 _UNDERCUT_WINDOW = (1, 5)
-# Maximum cumulative-time gap (s) at end of lap L-1 for a rival to be "in play".
+# Maximum gap (s) at the end of lap L for a rival to be "in play".
 _UNDERCUT_GAP_THRESHOLD_S = 3.0
 
 # Fallback compound palette (another agent owns colors.compound_colors); import
@@ -212,20 +218,10 @@ def _build_free_changes(
     return free
 
 
-def _cumtime_by_lap(lap_times: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Dict[int, float]]:
-    """Per-driver cumulative race time at the end of each completed lap."""
-    result: Dict[str, Dict[int, float]] = {}
-    for num, records in lap_times.items():
-        cum = 0.0
-        per_lap: Dict[int, float] = {}
-        for rec in sorted(records, key=lambda r: r["lap"]):
-            t = rec.get("time_s") or 0.0
-            if t <= 0:
-                continue
-            cum += t
-            per_lap[rec["lap"]] = cum
-        result[num] = per_lap
-    return result
+def _out_lap(stop_lap: int, records: List[Dict[str, Any]]) -> int:
+    """The lap a stop's out-lap was: the first one flagged ``pit_out``, normally ``stop_lap + 2``."""
+    flagged = [r["lap"] for r in records if r.get("pit_out") and 0 < r["lap"] - stop_lap <= 3]
+    return min(flagged) if flagged else stop_lap + 2
 
 
 def _build_undercuts(
@@ -238,7 +234,7 @@ def _build_undercuts(
     See the module docstring for the full methodology. Excludes any pair where
     either stop is under SC/VSC or is a drive-through.
     """
-    cumtime = _cumtime_by_lap(lap_times)
+    clock = race_clock_by_lap(lap_times)
     tla_by_num = {num: info.get("tla", num) for num, info in drivers.items()}
 
     # First real stop per driver by lap (ignore cheap / drive-through stops).
@@ -251,9 +247,9 @@ def _build_undercuts(
     undercuts: List[Dict[str, Any]] = []
     for att in clean_stops:
         a_num = att["num"]
-        a_lap = att["lap"]  # attacker pits on lap L
-        a_cum = cumtime.get(a_num, {})
-        if (a_lap - 1) not in a_cum:
+        a_lap = att["lap"]  # laps the attacker had completed when it came in
+        a_clock = clock.get(a_num, {})
+        if a_lap not in a_clock:
             continue
 
         for dfd in clean_stops:
@@ -264,21 +260,22 @@ def _build_undercuts(
             # Defender must pit 1-5 laps LATER.
             if not (lo <= d_lap - a_lap <= hi):
                 continue
-            d_cum = cumtime.get(d_num, {})
-            if (a_lap - 1) not in d_cum:
+            d_clock = clock.get(d_num, {})
+            if a_lap not in d_clock:
                 continue
 
-            gap_before = a_cum[a_lap - 1] - d_cum[a_lap - 1]
+            gap_before = a_clock[a_lap] - d_clock[a_lap]
             # Only rivals within threshold and AHEAD of the attacker (positive gap).
             if not (0 < gap_before <= _UNDERCUT_GAP_THRESHOLD_S):
                 continue
 
-            # Measure after the defender's pit cycle completes: the lap after
-            # the defender's out-lap, where both are on fresh rubber.
-            after_lap = d_lap + 1
-            if after_lap not in a_cum or after_lap not in d_cum:
+            # Both stops must be fully in the clock: the end of the defender's out-lap.
+            after_lap = _out_lap(d_lap, lap_times.get(d_num, []))
+            if after_lap not in a_clock or after_lap not in d_clock:
                 continue
-            gap_after = a_cum[after_lap] - d_cum[after_lap]
+            if any(s["num"] == a_num and a_lap < s["lap"] < after_lap for s in stops):
+                continue  # the attacker stopped again, so the gap holds two of its stops
+            gap_after = a_clock[after_lap] - d_clock[after_lap]
             gain = gap_before - gap_after
             worked = gap_after <= 0
 

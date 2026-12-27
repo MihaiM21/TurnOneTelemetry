@@ -1,14 +1,15 @@
 import pandas as pd
 import matplotlib.pyplot as plt
-from typing import Dict, Union
+from typing import Dict, Optional, Union
 
 from src.services.plotting.canvas import add_legacy_watermark
 from src.services.plotting import output as dirOrg
 from src.services.plotting import theme as setup_theme
 from src.repositories.plots import store_data_dict_to_mongo, get_plot_data_from_mongo
-from src.services.plotting.colors import get_driver_color
+from src.services.plotting.colors import session_pair_colors
 from src.ingestion.static_client import F1StaticClient
 from src.services.analysis.v2._helpers import (
+    get_driver_team_from_list,
     get_all_driver_codes, resolve_fastest_lap_window,
     extract_telemetry_for_lap, extract_position_for_lap,
     compute_distance, merge_distance_onto_telemetry, build_session_store
@@ -59,9 +60,9 @@ def _get_driver_telemetry(base_url: str, client: F1StaticClient, driver_tla: str
     return df_tel
 
 
-def _process_data(base_url: str, client: F1StaticClient, d1: str, d2: str, store=None) -> Dict:
-    color1 = get_driver_color(d1)
-    color2 = get_driver_color(d2)
+def _process_data(base_url: str, client: F1StaticClient, d1: str, d2: str, store=None,
+                  y: Optional[int] = None) -> Dict:
+    color1, color2 = session_pair_colors(get_driver_team_from_list(base_url, client), d1, d2, y)
 
     tel1 = _get_driver_telemetry(base_url, client, d1, store=store)
     tel2 = _get_driver_telemetry(base_url, client, d2, store=store)
@@ -146,7 +147,7 @@ def ThrottleBrakeComp(y: int, identifier: Union[int, str], e: str, d1: str, d2: 
         if not base_url:
             return ""
         store = build_session_store(y, identifier, e, client)
-        data = _process_data(base_url, client, d1, d2, store=store)
+        data = _process_data(base_url, client, d1, d2, store=store, y=y)
         if data and data.get('telemetry'):
             store_data_dict_to_mongo(
                 year=y, round_nr=round_nr, session_name=e, event_name=event_name,
@@ -181,7 +182,7 @@ def ThrottleBrakeCompData(y: int, identifier: Union[int, str], e: str, d1: str, 
         return {}
 
     store = build_session_store(y, identifier, e, client)
-    data = _process_data(base_url, client, d1, d2, store=store)
+    data = _process_data(base_url, client, d1, d2, store=store, y=y)
 
     if store_to_mongo and data and data.get('telemetry'):
         store_data_dict_to_mongo(

@@ -215,7 +215,7 @@ def build_payload_from_parts(
         info = drivers.get(num, {})
         tla = info.get("tla", num)
         team = info.get("team", "Unknown")
-        color = get_team_color(team)
+        color = info.get("color") or get_team_color(team)
 
         rows.append({
             "driver": tla,

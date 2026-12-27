@@ -32,6 +32,7 @@ from src.services.analysis.v2._race_helpers import (
     _leader_lap_timestamps,
     _time_to_lap,
     get_track_status_periods,
+    sensor_temperature,
 )
 from src.services.analysis.v2.session_store import SessionDataStore
 from src.services.plotting.canvas import add_legacy_watermark
@@ -111,8 +112,8 @@ def _build_weather_series(
         series.append({
             "time_s": time_s,
             "lap": lap,
-            "air_temp": _to_float(entry.get("AirTemp")),
-            "track_temp": _to_float(entry.get("TrackTemp")),
+            "air_temp": sensor_temperature(entry.get("AirTemp")),
+            "track_temp": sensor_temperature(entry.get("TrackTemp")),
             "humidity": _to_float(entry.get("Humidity")),
             "rainfall": rainfall,
             "wind_speed": _to_float(entry.get("WindSpeed")),

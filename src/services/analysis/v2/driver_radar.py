@@ -219,7 +219,7 @@ def _build_session_payload(
         rows.append({
             "tla": tla,
             "team": team,
-            "color": info.get("color") or colors_module.get_driver_color(tla),
+            "color": colors_module.driver_api_color(tla, team, y, info.get("color")),
             "raw": raw,
         })
 
@@ -271,13 +271,13 @@ class DriverRadarPlot:
 # ----------------------------------------------------------------------
 # Season / career scope
 # ----------------------------------------------------------------------
-def _season_meta(rows: List[Dict[str, Any]], driver: str) -> Dict[str, Any]:
+def _season_meta(rows: List[Dict[str, Any]], driver: str, year: Optional[int] = None) -> Dict[str, Any]:
     for row in rows:
         if row.get("driver_code") == driver:
             team = row.get("constructor", "")
             return {
                 "team": team,
-                "color": colors_module.get_team_color(team) if team else "#777777",
+                "color": colors_module.get_team_color(team, year) if team else "#777777",
             }
     return {"team": "", "color": "#777777"}
 
@@ -286,6 +286,7 @@ def _build_season_full_payload(
     race_rows: List[Dict[str, Any]],
     quali_rows: List[Dict[str, Any]],
     scope: str,
+    year: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Full-field season/career payload (every driver, scaled vs full field)."""
     field = season_field_metrics(race_rows, quali_rows)
@@ -293,7 +294,7 @@ def _build_season_full_payload(
 
     rows: List[Dict[str, Any]] = []
     for driver in sorted(field):
-        meta = _season_meta(all_rows, driver)
+        meta = _season_meta(all_rows, driver, year)
         rows.append({
             "tla": driver,
             "team": meta["team"],
@@ -338,7 +339,7 @@ class SeasonRadarData:
         def _generate() -> Dict[str, Any]:
             race_rows = fetch_season_results(y, "race")
             quali_rows = fetch_season_results(y, "qualifying")
-            return _build_season_full_payload(race_rows, quali_rows, "season")
+            return _build_season_full_payload(race_rows, quali_rows, "season", y)
 
         payload = season_cached_or_generate(y, SEASON_DATA_TYPE, _generate)
 
@@ -400,7 +401,7 @@ class CareerRadarData:
             for yr in year_list:
                 race_rows.extend(fetch_season_results(yr, "race"))
                 quali_rows.extend(fetch_season_results(yr, "qualifying"))
-            return _build_season_full_payload(race_rows, quali_rows, "career")
+            return _build_season_full_payload(race_rows, quali_rows, "career", max(year_list))
 
         # Cache against the newest year so a still-running season stays volatile.
         payload = season_cached_or_generate(max(year_list), career_data_type(year_list), _generate)

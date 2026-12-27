@@ -23,6 +23,7 @@ Findings from real 2025 stream data that shape the parsing here:
 """
 from __future__ import annotations
 
+import statistics
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from src.services.analysis.v2._helpers import parse_f1_time
@@ -53,6 +54,19 @@ def _via_store(store: Any, accessor: str, compute) -> Any:
     if callable(fn):
         return fn()
     return compute(store)
+
+
+def sensor_temperature(raw: Any) -> Optional[float]:
+    """A weather-station temperature, ``None`` when the sensor was silent.
+
+    A station that drops out is published as exactly ``0`` between two normal
+    readings; no F1 session has been run on a 0 degree track or in 0 degree air.
+    """
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value != 0.0 and value == value else None
 
 
 def _iter_driver_lines(entries: List[Dict[str, Any]]):
@@ -337,25 +351,67 @@ def get_clean_fastest_lap_window(store: "SessionDataStore", driver_num: str) -> 
     }
 
 
-def cumtime_by_lap(lap_times: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Dict[int, float]]:
-    """Per-driver cumulative race time at the end of each completed lap.
+# A lap whose line-crossing times disagree with its reported lap time by more than
+# this starts a new timing segment (red flag, a time that was never reported).
+_CLOCK_BREAK_S = 1.0
 
-    Shared promotion of the logic duplicated in ``pit_strategy._cumtime_by_lap``
-    and ``race_gaps._cumulative_times``. Only laps with a positive parsed
-    ``time_s`` contribute to the running sum.
+
+def race_clock_by_lap(lap_times: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Dict[int, float]]:
+    """``{car_number: {lap: session time at which the lap was completed}}``.
+
+    This is the clock every race gap is measured on. Summing lap times is not
+    enough: livetiming never publishes a time for race lap 1, so the sum starts
+    every driver level at the end of that lap and whatever they gained or lost on
+    it stays missing until the flag.
+
+    ``timestamp_s`` has the start offset but jitters by about a tenth, while
+    ``time_s`` is exact to the millisecond. So within a run of consecutive laps the
+    exact lap times are summed and the whole run is placed at the median of its
+    timestamps. The first run is extended back by one lap: lap 2's start is lap
+    1's finish. Records without timestamps fall back to the plain sum.
     """
     result: Dict[str, Dict[int, float]] = {}
     for num, records in lap_times.items():
-        cum = 0.0
-        per_lap: Dict[int, float] = {}
-        for rec in sorted(records, key=lambda r: r["lap"]):
-            t = rec.get("time_s") or 0.0
-            if t <= 0:
-                continue
-            cum += t
-            per_lap[rec["lap"]] = cum
-        result[num] = per_lap
+        laps = sorted(
+            (r for r in records if r.get("time_s") and r["time_s"] > 0), key=lambda r: r["lap"]
+        )
+        clock: Dict[int, float] = {}
+        if any(not r.get("timestamp_s") for r in laps):
+            total = 0.0
+            for r in laps:
+                total += float(r["time_s"])
+                clock[int(r["lap"])] = total
+            result[num] = clock
+            continue
+
+        run: List[Dict[str, Any]] = []
+        for rec in laps + [None]:
+            if run and (
+                rec is None
+                or rec["lap"] != run[-1]["lap"] + 1
+                or abs((rec["timestamp_s"] - run[-1]["timestamp_s"]) - rec["time_s"]) > _CLOCK_BREAK_S
+            ):
+                clock.update(_place_run(run, extend_back=int(run[0]["lap"]) - 1 not in clock))
+                run = []
+            if rec is not None:
+                run.append(rec)
+        result[num] = clock
     return result
+
+
+def _place_run(run: List[Dict[str, Any]], extend_back: bool) -> Dict[int, float]:
+    """Completion times for consecutive laps: exact lap times, anchored at the median timestamp."""
+    elapsed: List[float] = []
+    total = 0.0
+    for rec in run:
+        total += float(rec["time_s"])
+        elapsed.append(total)
+    start = statistics.median(rec["timestamp_s"] - e for rec, e in zip(run, elapsed))
+    placed = {int(rec["lap"]): start + e for rec, e in zip(run, elapsed)}
+    first = int(run[0]["lap"])
+    if extend_back and first > 1:
+        placed[first - 1] = start
+    return placed
 
 
 # ----------------------------------------------------------------------
@@ -511,7 +567,8 @@ __all__ = [
     "extract_pit_stops",
     "get_track_status_periods",
     "get_clean_fastest_lap_window",
-    "cumtime_by_lap",
+    "race_clock_by_lap",
+    "sensor_temperature",
     "best_sectors_from_entries",
     "extract_best_sectors",
     "extract_race_control_events",

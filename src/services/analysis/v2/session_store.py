@@ -61,6 +61,7 @@ from src.services.analysis.v2._race_helpers import (
     _compute_positions_by_lap,
     _compute_track_status_periods,
 )
+from src.services.plotting.colors import driver_api_color
 
 logger = get_logger(__name__)
 
@@ -433,7 +434,17 @@ class SessionDataStore:
         return self._cached("race_control", _load)
 
     def driver_list(self) -> Dict[str, Dict[str, Any]]:
-        """DriverList.json → ``{car_number: {tla, team, color, ...}}``."""
+        """DriverList.json → ``{car_number: {tla, team, color, ...}}``.
+
+        ``color`` is the API's own colour for the team, so every feature built on the
+        store agrees; the caches keep what upstream sent.
+        """
+        return {
+            num: {**info, "color": driver_api_color(info.get("tla"), info.get("team"), self.year, info.get("color"))}
+            for num, info in self._upstream_driver_list().items()
+        }
+
+    def _upstream_driver_list(self) -> Dict[str, Dict[str, Any]]:
         if self._derived_bundle is not None and "driver_list" in self._derived_bundle:
             return self._derived_bundle["driver_list"]
 
@@ -588,7 +599,7 @@ class SessionDataStore:
 
         # Order matters: dependencies first (driver_list before stints,
         # lap_times before track_status_periods).
-        _try("driver_list", self.driver_list)
+        _try("driver_list", self._upstream_driver_list)
         _try("lap_times", lambda: _compute_lap_times(self))
         _try("positions_by_lap", lambda: _compute_positions_by_lap(self))
         _try("pit_stops", lambda: _compute_pit_stops(self))

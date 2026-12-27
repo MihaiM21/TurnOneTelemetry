@@ -9,8 +9,8 @@ from src.services.plotting import theme as setup_theme
 from src.repositories.plots import store_data_dict_to_mongo, get_plot_data_from_mongo
 from src.ingestion.static_client import F1StaticClient
 from src.domain.mappings import get_driver_team_mapping
-from src.services.plotting.colors import get_driver_color
-from src.services.analysis.v2._helpers import build_session_store, parse_f1_time
+from src.services.plotting.colors import driver_api_color
+from src.services.analysis.v2._helpers import build_session_store, get_driver_team_from_list, parse_f1_time
 from src.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -136,7 +136,7 @@ def process_throttle_data(y: int, identifier: Union[int, str], e: str, client: F
     if not base_url: raise ValueError("URL sesiune negăsit")
         
     store = build_session_store(y, identifier, e, client)
-    driver_codes = get_all_driver_codes(base_url, client)
+    driver_info = get_driver_team_from_list(base_url, client)
     df_windows = get_fastest_lap_windows_pandas(base_url, client)
     df_telemetry = extract_telemetry_pandas(base_url, client, store=store)
     
@@ -158,11 +158,12 @@ def process_throttle_data(y: int, identifier: Union[int, str], e: str, client: F
             continue
         
         if avg_throttle > 0:
-            tla = driver_codes.get(drv, drv)
+            info = driver_info.get(str(drv), {})
+            tla = info.get('tla', drv)
             results.append({
                 'Driver': tla,
                 'Average Throttle (%)': round(avg_throttle, 2),
-                'Color': get_driver_color(tla)
+                'Color': driver_api_color(tla, info.get('team'), y)
             })
             
     results.sort(key=lambda x: x['Average Throttle (%)'], reverse=True)
