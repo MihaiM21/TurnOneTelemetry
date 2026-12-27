@@ -49,6 +49,7 @@ from src.ingestion.event_resolver import resolve_event
 from src.ingestion.reference import get_season_events
 from src.repositories import admin_jobs
 from src.repositories.mongo import MongoDBManager
+from src.repositories.result_validity import entry_is_usable, mark_copied_sessions
 from src.workers._job_progress import CANCELLED as _CANCELLED  # noqa: F401 - re-exported for tests
 from src.workers._job_progress import JobWriter
 from src.workers._job_progress import bump_metric as _bump_metric
@@ -215,6 +216,7 @@ def _existing_data_types(year: int) -> Dict[Tuple[str, str], Set[str]]:
     result: Dict[Tuple[str, str], Set[str]] = {}
     try:
         manager = MongoDBManager(year=year, version="v2")
+        mark_copied_sessions(manager._get_collection(year), year)
         for gp in manager.list_all_gps(year=year):
             name_key = _norm_name(gp.get("name"))
             for sess in gp.get("sessions", []) or []:
@@ -222,7 +224,8 @@ def _existing_data_types(year: int) -> Dict[Tuple[str, str], Set[str]]:
                 present = {
                     entry.get("data_type")
                     for entry in (sess.get("data", []) or [])
-                    if isinstance(entry, dict) and entry.get("data_type")
+                    # What a request would refuse to serve is missing, so the backfill replaces it.
+                    if isinstance(entry, dict) and entry.get("data_type") and entry_is_usable(sess, entry)
                 }
                 # Merge rather than overwrite in case a GP is split across docs.
                 result.setdefault((name_key, session_type), set()).update(present)
