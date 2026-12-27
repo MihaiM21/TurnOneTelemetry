@@ -47,6 +47,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 from src.core.logging import get_logger
 from src.ingestion.event_resolver import resolve_event
 from src.ingestion.reference import get_season_events
+from src.ingestion.source_policy import origin_scope
 from src.repositories import admin_jobs
 from src.repositories.mongo import MongoDBManager
 from src.repositories.result_validity import entry_is_usable, mark_copied_sessions
@@ -926,6 +927,12 @@ def execute_plan(
     progress_lock = threading.Lock()
 
     def _run_unit(unit: WorkUnit) -> None:
+        # Its own scope: the thread runs many units, and a result must not be labelled
+        # with the origins of the ones before it.
+        with origin_scope():
+            _run_one(unit)
+
+    def _run_one(unit: WorkUnit) -> None:
         present = None if unit.season_scope else _present(unit)
         with progress_lock:
             job.current = unit.label

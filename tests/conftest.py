@@ -31,6 +31,8 @@ os.environ["LOG_LEVEL"] = "WARNING"
 os.environ["LOG_FILE"] = "logs/test.log"
 os.environ["SENTRY_DSN"] = ""
 os.environ["F1_PROXY_BASE_URL"] = ""
+os.environ["F1TV_PRIVATE_MODE"] = "false"
+os.environ["DATA_SOURCES"] = "archive,feed,openf1"
 # No test may reach api.openf1.org by accident; OpenF1 tests enable it with mocked responses.
 os.environ["OPENF1_FALLBACK"] = "false"
 os.environ["OPENF1_MIN_INTERVAL_S"] = "0"
@@ -182,3 +184,14 @@ def _clear_admin_ui_rate_window():
     yield
     with admin_security._ui_lock:
         admin_security._ui_hits.clear()
+
+
+@pytest.fixture
+def archive_open(monkeypatch):
+    """The livetiming archive client may send requests, as in ``F1TV_PRIVATE_MODE``.
+
+    Everywhere else it refuses before any request is made (``source_policy``).
+    """
+    from src.core.config import settings
+
+    monkeypatch.setattr(settings, "f1tv_private_mode", True)

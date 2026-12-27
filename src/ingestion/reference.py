@@ -78,7 +78,11 @@ def fetch_livetiming_index(year: int) -> dict:
     from src.ingestion.static_client import F1StaticClient
 
     try:
-        return F1StaticClient().fetch_season_index(year)
+        index = F1StaticClient().fetch_season_index(year)
+        if index.get("_source") == "snapshot":
+            # The committed calendar is not news: the caller has it, and maybe a newer copy.
+            raise UpstreamUnavailableError(source="livetiming", reason=f"No live source lists season {year}.")
+        return index
     except (SessionNotFoundError, DataNotAvailableError, UpstreamUnavailableError):
         raise
     except Exception as exc:

@@ -20,6 +20,7 @@ from src.services.analysis.v2 import session_store as store_module
 from src.services.analysis.v2.session_store import SessionDataStore
 from tests.unit.ingestion.test_openf1_streams import LIVETIMING, QUALI_PATH, FakeOpenF1
 
+
 CAR_URL = LIVETIMING + QUALI_PATH + "CarData.z.jsonStream"
 LIVETIMING_ANY = re.compile(r"https://livetiming\.formula1\.com/static/.*")
 SENTINEL = [{"_timestamp": "00:00:01.000", "Entries": [], "sentinel": True}]
@@ -62,6 +63,7 @@ def livetiming_calls(mock):
 
 
 # --------------------------------------------------------------------------- season index
+@pytest.mark.usefixtures("archive_open")
 def test_index_401_falls_back_to_openf1_and_locks_the_season(fallback_on, rsps):
     rsps.add(responses.GET, f"{LIVETIMING}2026/Index.json", status=401)
     client = F1StaticClient()
@@ -73,6 +75,7 @@ def test_index_401_falls_back_to_openf1_and_locks_the_season(fallback_on, rsps):
     assert client.livetiming_locked(2026) is True
 
 
+@pytest.mark.usefixtures("archive_open")
 def test_fallback_index_is_cached_so_livetiming_is_not_hammered(fallback_on, rsps):
     rsps.add(responses.GET, f"{LIVETIMING}2026/Index.json", status=401)
     client = F1StaticClient()
@@ -81,6 +84,7 @@ def test_fallback_index_is_cached_so_livetiming_is_not_hammered(fallback_on, rsp
     assert len(livetiming_calls(rsps)) == 1
 
 
+@pytest.mark.usefixtures("archive_open")
 def test_index_401_with_fallback_off_raises(rsps):
     assert settings.openf1_fallback is False  # tests/conftest.py default
     rsps.add(responses.GET, f"{LIVETIMING}2026/Index.json", status=401)
@@ -89,6 +93,7 @@ def test_index_401_with_fallback_off_raises(rsps):
     assert openf1_calls(rsps) == []
 
 
+@pytest.mark.usefixtures("archive_open")
 def test_index_401_before_2023_raises_even_with_fallback(fallback_on, rsps):
     rsps.add(responses.GET, f"{LIVETIMING}2022/Index.json", status=401)
     with pytest.raises(LivetimingAccessError):
@@ -96,6 +101,7 @@ def test_index_401_before_2023_raises_even_with_fallback(fallback_on, rsps):
     assert openf1_calls(rsps) == []
 
 
+@pytest.mark.usefixtures("archive_open")
 def test_working_livetiming_index_is_not_locked(fallback_on, rsps):
     rsps.add(responses.GET, f"{LIVETIMING}2026/Index.json", json={"Year": 2026, "Meetings": []})
     client = F1StaticClient()
@@ -105,6 +111,7 @@ def test_working_livetiming_index_is_not_locked(fallback_on, rsps):
 
 
 # --------------------------------------------------------------------------- stream parsers
+@pytest.mark.usefixtures("archive_open")
 def test_compressed_stream_401_returns_rebuilt_car_data(fallback_on, rsps):
     rsps.add(responses.GET, CAR_URL, status=401)
     packets = F1StaticClient().parse_compressed_stream(CAR_URL)
@@ -112,6 +119,7 @@ def test_compressed_stream_401_returns_rebuilt_car_data(fallback_on, rsps):
     assert set(packets[0]["Entries"][0]["Cars"]) == {"63", "12"}
 
 
+@pytest.mark.usefixtures("archive_open")
 def test_compressed_stream_without_fallback_kwarg_raises(fallback_on, rsps):
     rsps.add(responses.GET, CAR_URL, status=401)
     with pytest.raises(LivetimingAccessError):
@@ -119,12 +127,14 @@ def test_compressed_stream_without_fallback_kwarg_raises(fallback_on, rsps):
     assert openf1_calls(rsps) == []
 
 
+@pytest.mark.usefixtures("archive_open")
 def test_compressed_stream_401_with_setting_off_raises(rsps):
     rsps.add(responses.GET, CAR_URL, status=401)
     with pytest.raises(LivetimingAccessError):
         F1StaticClient().parse_compressed_stream(CAR_URL)
 
 
+@pytest.mark.usefixtures("archive_open")
 def test_unsupported_file_reraises_the_original_access_error(fallback_on, rsps):
     url = LIVETIMING + QUALI_PATH + "TeamRadio.jsonStream"
     rsps.add(responses.GET, url, status=401)
@@ -133,6 +143,7 @@ def test_unsupported_file_reraises_the_original_access_error(fallback_on, rsps):
     assert "401" in exc.value.reason
 
 
+@pytest.mark.usefixtures("archive_open")
 def test_json_file_401_falls_back_and_stream_after_index_lock_skips_livetiming(fallback_on, rsps):
     rsps.add(responses.GET, f"{LIVETIMING}2026/Index.json", status=401)
     driver_url = LIVETIMING + QUALI_PATH + "DriverList.json"
@@ -205,10 +216,11 @@ def test_store_serves_openf1_when_livetiming_401_and_tags_provenance(fallback_on
     assert len(store.raw) >= 1 and all(src.startswith("openf1:") for src, _ in store.raw.values())
 
 
-def test_real_gridfs_entry_wins_and_openf1_is_never_called(fallback_on, rsps, make_store):
+def test_real_gridfs_entry_wins_and_openf1_is_never_called(fallback_on, rsps, make_store, monkeypatch):
     rsps.add(responses.GET, LIVETIMING_ANY, status=401)
     store = make_store()
-    store.raw[(2026, 24, "Q", "car_data")] = (store.source, SENTINEL)
+    store.raw[(2026, 24, "Q", "car_data")] = ("archive:" + store.source, SENTINEL)
+    monkeypatch.setattr(store_module, "has_raw_stream", lambda tag, stream: tag.startswith("archive:"))
     assert store.car_data() == SENTINEL
     assert openf1_calls(rsps) == []
     assert livetiming_calls(rsps) == []
@@ -235,7 +247,15 @@ def _z_line(payload):
     return '00:00:01.000"' + base64.b64encode(body).decode() + '"'
 
 
-def test_livetiming_200_is_stored_under_the_real_source(fallback_on, rsps, make_store):
+def test_openf1_streams_never_touch_livetiming(fallback_on, rsps, make_store):
+    store = make_store()
+    store.timing_data()
+    store.car_data()
+    assert livetiming_calls(rsps) == []
+
+
+@pytest.mark.usefixtures("archive_open")
+def test_private_mode_files_livetiming_data_as_f1tv(fallback_on, rsps, make_store):
     packet = {"Entries": [{"Utc": "2026-11-21T04:13:00+00:00", "Cars": {"63": {"Channels": {"2": 301}}}}]}
     rsps.add(responses.GET, CAR_URL, body=_z_line(packet))
     rsps.add(responses.GET, LIVETIMING + QUALI_PATH + "SessionInfo.json",
@@ -244,17 +264,18 @@ def test_livetiming_200_is_stored_under_the_real_source(fallback_on, rsps, make_
     data = store.car_data()
     assert data[0]["Entries"][0]["Cars"]["63"]["Channels"]["2"] == 301
     source, stored = _raw_entry(store)
-    assert source == store.source
+    assert source == "f1tv:" + store.source
     assert stored == data
     assert openf1_calls(rsps) == []
 
 
+@pytest.mark.usefixtures("archive_open")
 def test_locked_season_skips_livetiming_for_streams(fallback_on, rsps, make_store):
     rsps.add(responses.GET, f"{LIVETIMING}2026/Index.json", status=401)
     rsps.add(responses.GET, LIVETIMING_ANY, status=401)
     F1StaticClient().fetch_season_index(2026)  # locks 2026 (shared process-wide index cache)
     store = make_store()
-    assert store._livetiming_locked is True
+    assert store.client.livetiming_locked(2026) is True
     before = len(livetiming_calls(rsps))
     data = store.car_data()
     assert data and len(livetiming_calls(rsps)) == before

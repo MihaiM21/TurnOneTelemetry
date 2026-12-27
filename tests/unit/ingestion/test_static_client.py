@@ -8,6 +8,9 @@ from src.ingestion import calendar as cal
 from src.ingestion import event_resolver as resolver_mod
 from src.ingestion.static_client import F1StaticClient, source_token
 
+#: These tests exercise the archive client itself, which only private mode may use.
+pytestmark = pytest.mark.usefixtures("archive_open")
+
 
 def _meeting(key, name, sessions, number=None, location="", country="", circuit=""):
     return {

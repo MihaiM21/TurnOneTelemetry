@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, Optional
 import gridfs
 
 from src.core.logging import get_logger
+from src.ingestion.source_policy import ARCHIVE_CLOSED_AT, stored_filter
 from src.repositories.mongo import convert_numpy_types, get_mongo_client
 
 logger = get_logger(__name__)
@@ -123,10 +124,10 @@ def get_raw_stream(
 ) -> Optional[Any]:
     """Return the stored parsed stream, or ``None`` on miss.
 
-    ``source`` is the livetiming session path the caller is about to fetch
-    (``static_client.source_token``). A blob is only served when it was written for
-    that exact session; a blob with no recorded source (written before provenance
-    existed) or a different one is a miss and gets overwritten by the next write.
+    ``source`` is a provenance tag, ``{origin}:{session path}`` (``source_policy.tag``).
+    A blob is only served when it was written for that exact session from that origin; a
+    blob with no recorded source (written before provenance existed) or a different one
+    is a miss.
     The ``(year, round, session)`` filename alone cannot be trusted: round numbers
     have been renumbered and an earlier resolver served one event's data under
     another's key.
@@ -138,7 +139,7 @@ def get_raw_stream(
     try:
         query = {"filename": name, "metadata.schema_version": SCHEMA_VERSION}
         if source is not None:
-            query["metadata.source"] = source
+            query.update(stored_filter(source, "metadata.source", "uploadDate"))
         grid_out = _bucket().find_one(query)
         if grid_out is None:
             return None
@@ -148,13 +149,39 @@ def get_raw_stream(
         return None
 
 
+def find_raw_stream(source: str, stream_name: str) -> Optional[Any]:
+    """A stored stream by provenance tag alone, for callers that do not know the round."""
+    try:
+        grid_out = _bucket().find_one({
+            "metadata.stream": stream_name, "metadata.schema_version": SCHEMA_VERSION,
+            **stored_filter(source, "metadata.source", "uploadDate"),
+        })
+        return None if grid_out is None else _shared((source, stream_name), lambda: _decode(grid_out.read()))
+    except Exception as exc:  # fail open, like get_raw_stream
+        logger.debug("raw_stream_cache read skipped (%s %s): %s", source, stream_name, exc)
+        return None
+
+
+def has_raw_stream(source: str, stream_name: str) -> bool:
+    """Whether :func:`find_raw_stream` would find something, without loading it."""
+    try:
+        return _files_collection().find_one({
+            "metadata.stream": stream_name, "metadata.schema_version": SCHEMA_VERSION,
+            **stored_filter(source, "metadata.source", "uploadDate"),
+        }, {"_id": 1}) is not None
+    except Exception as exc:
+        logger.debug("raw_stream_cache lookup skipped (%s %s): %s", source, stream_name, exc)
+        return False
+
+
 def store_raw_stream(
     year: int, round_nr: Any, session: str, stream_name: str, data: Any, source: Optional[str] = None
 ) -> bool:
     """Upsert a parsed stream (gzipped JSON). Returns ``True`` on success.
 
-    Any existing blob for the same filename is deleted first so the cache holds
-    exactly one current copy. numpy types are converted before serialising. Any
+    An existing blob for the same filename *and source* is replaced, so the cache holds
+    one current copy per origin. Copies from other origins are left alone: the ones from
+    livetiming's archive cannot be downloaded again. numpy types are converted before serialising. Any
     error is swallowed — a cache write must never break a request.
     """
     name = _filename(year, round_nr, session, stream_name)
@@ -163,7 +190,7 @@ def store_raw_stream(
             json.dumps(convert_numpy_types(data)).encode("utf-8")
         )
         fs = _bucket()
-        for existing in fs.find({"filename": name}):
+        for existing in fs.find({"filename": name, "metadata.source": source}):
             fs.delete(existing._id)
         fs.put(
             payload,
@@ -235,12 +262,15 @@ def list_raw_stream_sessions(year: Optional[int] = None) -> list:
                 "bytes": 0,
                 "schema_drift": 0,
                 "newest": None,
+                "irreplaceable": 0,
             })
             entry["streams"].append(stream)
             entry["bytes"] += int(doc.get("length") or 0)
             if meta.get("schema_version") != SCHEMA_VERSION:
                 entry["schema_drift"] += 1
             uploaded = doc.get("uploadDate")
+            if uploaded and uploaded < ARCHIVE_CLOSED_AT:
+                entry["irreplaceable"] += 1
             if uploaded and (entry["newest"] is None or uploaded > entry["newest"]):
                 entry["newest"] = uploaded
     except Exception as exc:
@@ -258,11 +288,16 @@ def list_raw_stream_sessions(year: Optional[int] = None) -> list:
 
 
 def delete_raw_streams(session_key: str) -> int:
-    """Drop every stream blob for one session. Returns the number removed."""
+    """Drop one session's stream blobs. Returns the number removed.
+
+    Copies made while livetiming's archive was open are kept: nothing can replace them.
+    """
     removed = 0
     try:
         fs = _bucket()
-        for existing in fs.find({"filename": {"$regex": f"^{re.escape(session_key)}:"}}):
+        for existing in fs.find({
+            "filename": {"$regex": f"^{re.escape(session_key)}:"}, "uploadDate": {"$gte": ARCHIVE_CLOSED_AT},
+        }):
             fs.delete(existing._id)
             removed += 1
     except Exception as exc:
@@ -286,7 +321,9 @@ def raw_cache_totals() -> dict:
 __all__ = [
     "SCHEMA_VERSION",
     "delete_raw_streams",
+    "find_raw_stream",
     "get_raw_stream",
+    "has_raw_stream",
     "list_raw_stream_sessions",
     "raw_cache_totals",
     "store_raw_stream",

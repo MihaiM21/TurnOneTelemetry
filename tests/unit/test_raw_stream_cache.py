@@ -144,11 +144,15 @@ def test_legacy_blob_without_a_source_is_a_miss_when_a_source_is_required(fake_b
     assert rsc.get_raw_stream(2026, 3, "Q", "timing_data", source=JAPAN_Q) is None
 
 
-def test_rewrite_after_a_mismatch_replaces_the_stale_blob(fake_bucket):
+def test_writing_one_session_keeps_the_copies_of_others(fake_bucket):
+    """A copy from the closed archive cannot be downloaded again, whatever is written later."""
     rsc.store_raw_stream(2026, 3, "Q", "timing_data", [{"who": "australia"}], source=AUSTRALIA_Q)
     rsc.store_raw_stream(2026, 3, "Q", "timing_data", [{"who": "japan"}], source=JAPAN_Q)
-    assert len(fake_bucket.files) == 1
+    rsc.store_raw_stream(2026, 3, "Q", "timing_data", [{"who": "japan, openf1"}], source="openf1:" + JAPAN_Q)
+    rsc.store_raw_stream(2026, 3, "Q", "timing_data", [{"who": "japan, again"}], source="openf1:" + JAPAN_Q)
+    assert len(fake_bucket.files) == 3
     assert rsc.get_raw_stream(2026, 3, "Q", "timing_data", source=JAPAN_Q) == [{"who": "japan"}]
+    assert rsc.get_raw_stream(2026, 3, "Q", "timing_data", source="openf1:" + JAPAN_Q) == [{"who": "japan, again"}]
 
 
 # ----------------------------------------------------------------------

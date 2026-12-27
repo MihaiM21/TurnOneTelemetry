@@ -18,7 +18,7 @@ PROXY = "https://f1-proxy.example.workers.dev"
 
 
 @pytest.fixture(autouse=True)
-def _fresh_index_cache():
+def _fresh_index_cache(archive_open):
     sc.clear_index_cache()
     yield
     sc.clear_index_cache()

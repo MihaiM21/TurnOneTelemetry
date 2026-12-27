@@ -644,6 +644,29 @@ def load_snapshot(year: int) -> Optional[list[dict]]:
     return from_payload(payload)
 
 
+def snapshot_index(year: int) -> Optional[dict]:
+    """A livetiming-shaped season index from the committed calendar, or ``None``.
+
+    Only sessions whose livetiming path is on file are listed.
+    """
+    meetings = []
+    for event in load_snapshot(year) or []:
+        sessions = [
+            {"Key": s.get("key"), "Type": s.get("type", ""), "Name": s.get("name", ""), "Path": s["path"],
+             "Number": s.get("number"), "StartDate": s.get("startDate", ""), "EndDate": s.get("endDate", "")}
+            for s in event.get("sessions") or [] if s.get("path")
+        ]
+        if sessions:
+            meetings.append({
+                "Key": event.get("key"), "Name": event.get("grandPrix", ""), "Code": event.get("code", ""),
+                "OfficialName": event.get("officialName", ""), "Location": event.get("location", ""),
+                "Country": {"Name": event.get("country", "")},
+                "Circuit": {"Key": event.get("circuitKey"), "ShortName": event.get("circuit", "")},
+                "Sessions": sessions,
+            })
+    return {"Year": int(year), "Meetings": meetings, "_source": "snapshot"} if meetings else None
+
+
 def from_payload(payload: dict) -> list[dict]:
     """Inverse of :func:`to_payload`."""
     events = payload.get("events") or []
