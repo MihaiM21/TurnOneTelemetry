@@ -4,6 +4,7 @@ Helper functions to integrate MongoDB storage with F1 telemetry plot generation
 
 from src.ingestion.calendar import COUNTRY_CODES as _COUNTRY_CODES, country_code_from_event_name
 from src.repositories.mongo import MongoDBManager, convert_numpy_types
+from src.repositories.result_validity import mark_copied_sessions
 from src.core.exceptions import (
     DataNotAvailableError as _DNAErr,
     SessionNotFoundError as _SNFErr,
@@ -466,6 +467,9 @@ def get_plot_data_from_mongo(year: int, identifier: Union[int, str], event_name:
         if 'throttle_comparison' in data_type_candidates and 'throttle_comparison_drivers' not in data_type_candidates:
             data_type_candidates.append('throttle_comparison_drivers')
 
+        if version == 'v2' and not is_season_identifier(identifier):
+            mark_copied_sessions(collection, year)
+
         data = None
         selected_data_type = None
         for candidate_type in data_type_candidates:
@@ -483,6 +487,9 @@ def get_plot_data_from_mongo(year: int, identifier: Union[int, str], event_name:
         if data:
             logger.info("Retrieved %s from MongoDB cache for %s - %s", selected_data_type, gp_id,
                         session_type)
+            if version == 'v2':
+                from src.services.plotting.colors import refresh_payload_colors
+                data = refresh_payload_colors(selected_data_type, data, year)
             # Return data with metadata so we don't need to load session
             return {
                 'data': data,

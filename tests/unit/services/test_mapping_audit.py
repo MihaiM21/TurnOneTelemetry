@@ -53,3 +53,14 @@ def test_missing_calendar_is_reported_not_fatal(monkeypatch):
     monkeypatch.setattr(mapping_audit, "_calendar_gp_ids", lambda y: None)
     report = audit_year(2026, [_gp("2026_AUS", "A")])
     assert report["calendar_available"] is False and report["unknown_gp_ids"] == []
+
+
+def test_a_recoloured_and_resorted_copy_is_still_found(monkeypatch):
+    """What production held in Dec 2026: Australia's laps under Japan, but not byte for byte."""
+    monkeypatch.setattr(mapping_audit, "_calendar_gp_ids", lambda y: {"2026_AUS": "A", "2026_JPN": "J"})
+    laps = [{"Driver": d, "LapTime": f"1:18.{500 + i}", "Color": "#111111"} for i, d in enumerate("ABCDEFGH")]
+    report = audit_year(2026, [
+        _gp("2026_AUS", "A", ("Q", "qualifying_results", laps, None)),
+        _gp("2026_JPN", "J", ("Q", "qualifying_results", [{**r, "Color": "#222222"} for r in laps[::-1]], None)),
+    ])
+    assert report["copied_sessions"] == [{"gp_id": "2026_JPN", "session": "Q", "copied_from": "2026_AUS"}]

@@ -82,14 +82,16 @@ def _driver_series(
     return [by_round[r]["position"] if r in by_round else None for r in rounds]
 
 
-def _driver_meta(results: List[Dict[str, Any]], driver: str) -> Dict[str, Any]:
+def _driver_meta(
+    results: List[Dict[str, Any]], driver: str, year: Optional[int] = None
+) -> Dict[str, Any]:
     for row in results:
         if row.get("driver_code") == driver:
             team = row.get("constructor", "")
             return {
                 "tla": driver,
                 "team": team,
-                "color": colors_module.get_team_color(team) if team else "#777777",
+                "color": colors_module.get_team_color(team, year) if team else "#777777",
             }
     return {"tla": driver, "team": "", "color": "#777777"}
 
@@ -135,6 +137,7 @@ def build_payload_from_results(
     quali_results: List[Dict[str, Any]],
     window: int,
     selected: Optional[List[str]] = None,
+    year: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Assemble the full-field season-form payload (test seam).
 
@@ -153,7 +156,7 @@ def build_payload_from_results(
     for driver in all_drivers:
         finish = _driver_series(race_results, rounds, driver)
         quali = _driver_series(quali_results, rounds, driver)
-        meta = _driver_meta(race_results, driver) or _driver_meta(quali_results, driver)
+        meta = _driver_meta(race_results, driver, year) or _driver_meta(quali_results, driver, year)
         drivers_payload.append({
             "tla": driver,
             "team": meta["team"],
@@ -177,7 +180,7 @@ def _filter_drivers(payload: Dict[str, Any], selected: List[str]) -> Dict[str, A
 def _build_full_payload(year: int, window: int) -> Dict[str, Any]:
     race_results = fetch_season_results(year, "race")
     quali_results = fetch_season_results(year, "qualifying")
-    return build_payload_from_results(race_results, quali_results, window)
+    return build_payload_from_results(race_results, quali_results, window, year=year)
 
 
 class SeasonFormData:

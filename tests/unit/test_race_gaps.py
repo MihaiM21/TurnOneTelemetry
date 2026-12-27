@@ -153,12 +153,41 @@ def test_average_race_trace_math():
     assert [p["gap_s"] for p in by["CCC"]["laps"]] == [-2.0, -6.0, -12.0]
 
 
-def test_reference_pace_is_winner_average():
-    pace = rg._reference_pace(
-        _SyntheticStore._LAP_TIMES,
-        rg._cumulative_times(_SyntheticStore._LAP_TIMES),
-    )
-    assert pace == pytest.approx(90.0)
+def _race_with_a_start(monkeypatch):
+    """Lap 1 carries no time. BBB leads AAA by 2 s after it; AAA is faster but only gets to 0.5 s."""
+    def laps(start, times):
+        t, out = start, []
+        for lap, lap_time in enumerate(times, start=2):
+            t += lap_time
+            out.append({"lap": lap, "time_s": lap_time, "timestamp_s": t})
+        return out
+
+    records = {"1": laps(1002.0, [89.5] * 3), "2": laps(1000.0, [90.0] * 3), "3": laps(1005.0, [91.0])}
+    monkeypatch.setattr(rg, "extract_lap_times", lambda store: records)
+    monkeypatch.setattr(rg, "get_track_status_periods", lambda s: [])
+
+
+def test_time_won_on_lap_one_counts(monkeypatch):
+    """Abu Dhabi 2026: summing lap times made PIA the winner of a race VER won."""
+    _race_with_a_start(monkeypatch)
+    payload = rg._build_payload(_SyntheticStore(), "leader", drivers_filter=None)
+    by = {d["driver"]: [(p["lap"], p["gap_s"]) for p in d["laps"]] for d in payload}
+    assert by["BBB"] == [(1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0)]
+    assert by["AAA"] == [(1, 2.0), (2, 1.5), (3, 1.0), (4, 0.5)]
+
+
+def test_a_retirement_is_not_listed_ahead_of_the_finishers(monkeypatch):
+    _race_with_a_start(monkeypatch)
+    payload = rg._build_payload(_SyntheticStore(), "leader", drivers_filter=None)
+    assert [d["driver"] for d in payload] == ["BBB", "AAA", "CCC"]
+
+
+def test_race_trace_is_level_with_the_winner_at_both_ends(monkeypatch):
+    _race_with_a_start(monkeypatch)
+    payload = rg._build_payload(_SyntheticStore(), "average", drivers_filter=None)
+    by = {d["driver"]: [p["gap_s"] for p in d["laps"]] for d in payload}
+    assert by["BBB"] == [0.0, 0.0, 0.0, 0.0]
+    assert by["AAA"] == [-2.0, -1.5, -1.0, -0.5]
 
 
 # ---------------------------------------------------------------------------

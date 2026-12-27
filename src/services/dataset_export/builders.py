@@ -20,6 +20,7 @@ from src.services.analysis.v2._race_helpers import (
     _TRACK_STATUS_CODES,
     _session_start_utc_timestamp,
     extract_race_control_events,
+    sensor_temperature,
 )
 from src.services.analysis.v2._helpers import parse_f1_time
 from src.services.dataset_export.laps import deleted_laps_from_rcm, extract_lap_records, join_lap_context
@@ -280,8 +281,8 @@ def build_weather(store: Any, target: Target) -> pd.DataFrame:
 
         rows.append({
             "timestamp_s": timestamp_s,
-            "air_temp": _float("AirTemp"),
-            "track_temp": _float("TrackTemp"),
+            "air_temp": sensor_temperature(entry.get("AirTemp")),
+            "track_temp": sensor_temperature(entry.get("TrackTemp")),
             "humidity": _float("Humidity"),
             "pressure": _float("Pressure"),
             "wind_speed": _float("WindSpeed"),

@@ -126,35 +126,58 @@ def test_last_period_open_ended(store):
 
 
 # ----------------------------------------------------------------------
-# cumtime_by_lap
+# race_clock_by_lap
 # ----------------------------------------------------------------------
-def test_cumtime_by_lap_accumulates_in_order():
-    lap_times = {
-        "1": [
-            {"lap": 1, "time_s": 90.0, "timestamp_s": 0.0},
-            {"lap": 2, "time_s": 91.5, "timestamp_s": 0.0},
-            {"lap": 3, "time_s": 89.0, "timestamp_s": 0.0},
-        ]
-    }
-    cum = rh.cumtime_by_lap(lap_times)
-    assert cum["1"][1] == pytest.approx(90.0)
-    assert cum["1"][2] == pytest.approx(181.5)
-    assert cum["1"][3] == pytest.approx(270.5)
+def _laps(first_lap, start, times, jitter=()):
+    """Records for consecutive laps starting at session time ``start``."""
+    out, t = [], start
+    for i, lap_time in enumerate(times):
+        t += lap_time
+        out.append({"lap": first_lap + i, "time_s": lap_time,
+                    "timestamp_s": t + (jitter[i] if i < len(jitter) else 0.0)})
+    return out
 
 
-def test_cumtime_by_lap_skips_invalid_times():
-    lap_times = {
-        "1": [
-            {"lap": 1, "time_s": 90.0, "timestamp_s": 0.0},
-            {"lap": 2, "time_s": 0.0, "timestamp_s": 0.0},
-            {"lap": 3, "time_s": -1.0, "timestamp_s": 0.0},
-            {"lap": 4, "time_s": 88.0, "timestamp_s": 0.0},
-        ]
-    }
-    cum = rh.cumtime_by_lap(lap_times)
-    assert 2 not in cum["1"]
-    assert 3 not in cum["1"]
-    assert cum["1"][4] == pytest.approx(178.0)
+def test_race_clock_recovers_lap_one_from_the_start_of_lap_two():
+    """Livetiming has no time for race lap 1: records start at lap 2."""
+    clock = rh.race_clock_by_lap({"1": _laps(2, 1000.0, [90.0, 89.5]), "2": _laps(2, 1001.5, [90.0, 89.0])})
+    assert sorted(clock["1"]) == [1, 2, 3]
+    assert clock["2"][1] - clock["1"][1] == pytest.approx(1.5)
+    assert clock["2"][3] - clock["1"][3] == pytest.approx(1.0)
+
+
+def test_race_clock_keeps_exact_lap_times_despite_timestamp_jitter():
+    clock = rh.race_clock_by_lap({"1": _laps(2, 1000.0, [90.0] * 5, jitter=[0.15, 0.0, -0.12, 0.0, 0.05])})
+    laps = [clock["1"][n] for n in range(1, 7)]
+    assert [b - a for a, b in zip(laps, laps[1:])] == pytest.approx([90.0] * 5)
+    assert laps[0] == pytest.approx(1000.0)
+
+
+def test_race_clock_survives_a_lap_without_a_time():
+    """A lap that was never timed must not shift every later lap earlier."""
+    records = _laps(2, 1000.0, [90.0, 90.0]) + _laps(5, 1300.0, [90.0])   # lap 4 took 120 s, untimed
+    clock = rh.race_clock_by_lap({"1": records})
+    assert clock["1"][3] == pytest.approx(1180.0)
+    assert clock["1"][4] == pytest.approx(1300.0)
+    assert clock["1"][5] == pytest.approx(1390.0)
+
+
+def test_race_clock_follows_the_timestamps_across_a_stoppage():
+    """Red flag: 30 minutes pass that no lap time contains."""
+    records = _laps(2, 1000.0, [90.0, 90.0]) + _laps(4, 1180.0 + 1800.0, [90.0, 90.0])
+    clock = rh.race_clock_by_lap({"1": records})
+    assert clock["1"][3] == pytest.approx(1180.0)
+    assert clock["1"][4] == pytest.approx(1180.0 + 1800.0 + 90.0)
+
+
+def test_race_clock_without_timestamps_sums_lap_times():
+    lap_times = {"1": [{"lap": 1, "time_s": 90.0}, {"lap": 2, "time_s": 0.0}, {"lap": 3, "time_s": 88.0}]}
+    assert rh.race_clock_by_lap(lap_times)["1"] == {1: 90.0, 3: 178.0}
+
+
+@pytest.mark.parametrize("raw,expected", [("28.5", 28.5), ("0", None), (0.0, None), ("", None), (None, None)])
+def test_silent_temperature_sensor_is_none(raw, expected):
+    assert rh.sensor_temperature(raw) == expected
 
 
 # ----------------------------------------------------------------------

@@ -5,24 +5,30 @@ Compares two drivers' fastest laps corner-by-corner: where each one is
 gaining or losing time, who brakes later, who carries more apex speed.
 
 Methodology:
-  * Both drivers' ``Time`` is interpolated (``np.interp``) onto a common
-    distance grid built from the union span of their fastest-lap distances.
+  * Each lap is a ``_field_laps.load_lap`` trace: distance integrates the car's
+    own speed, so it advances with every sample. (Distance used to be the nearest
+    position sample's; it stood still and then jumped 10-20 m, and the delta
+    jumped with it.) Driver2's lap is scaled to driver1's length, so both laps
+    start and finish together -- the Lap Duel convention -- and the delta ends at
+    exactly the lap-time gap.
   * ``delta(d) = t2(d) - t1(d)``, so **positive delta means driver2 is
     BEHIND driver1** at that point on track (driver2's elapsed time is
     larger) and **negative delta means driver2 is AHEAD**. This mirrors the
     usual "delta to reference" convention where driver1 is the reference lap.
   * Corners are detected on driver1's telemetry via ``detect_corners``
-    (``_helpers``). Corner *numbers* come from the circuit JSON's ``corners``
-    (nearest ``position`` within ~150 units of the apex's raw X/Y -- telemetry
-    and circuit-corner positions share the same unrotated coordinate frame);
-    if no circuit info is available, or no corner is found within the match
-    radius, corners are numbered sequentially in track order.
+    (``_helpers``). Their *numbers* come from the circuit JSON: every numbered
+    corner is placed on driver1's lap (nearest point of its X/Y path; telemetry
+    and circuit positions share one unrotated frame, ``rotation`` is only for
+    drawing) and an apex takes the number of the nearest one along the lap. The
+    comparison is along the lap because the slowest point is often tens of metres
+    before or after the marker. An apex with no corner close enough has
+    ``number: null`` -- never a made-up number.
   * Per corner: ``min_speed`` for each driver is the minimum speed within
     +-40 m of the apex distance; ``braking_point`` is found by scanning
     backward from the apex for the first sample with ``Brake > 0``; the
     ``delta_gain`` is ``delta(apex + 60m) - delta(apex - 120m)`` — positive
-    means driver2 gained time through the corner (relative to driver1),
-    negative means driver1 gained.
+    means driver2 lost time to driver1 through the corner, negative means
+    driver2 gained. ``beneficiary`` is whoever gained.
 
 Any session (practice/qualifying/race all have CarData + Position streams).
 """
@@ -32,6 +38,7 @@ from typing import Any, Dict, List, Optional, Union
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 
 from src.core.exceptions import DataNotAvailableError
 from src.core.logging import get_logger
@@ -41,20 +48,20 @@ from src.services.analysis.v2._helpers import (
     detect_corners,
     get_all_driver_codes,
     get_circuit_info_for_session,
-    get_fastest_lap_telemetry,
 )
+from src.services.analysis.v2._field_laps import load_lap
 from src.services.analysis.v2.session_store import SessionDataStore
 from src.services.plotting.canvas import add_legacy_watermark
 from src.services.plotting import output as dirOrg
 from src.services.plotting import theme as setup_theme
-from src.services.plotting.colors import get_driver_color
+from src.services.plotting.colors import driver_api_color, pair_colors
 
 logger = get_logger(__name__)
 
 DATA_TYPE = "corner_duel"
 
-_CHANNELS = ["2", "5"]  # Speed, Brake
-_CORNER_NUMBER_MATCH_RADIUS = 150.0
+_CORNER_ON_TRACK_RADIUS = 400.0   # raw units (40 m): a corner further off the path is not on this lap
+_CORNER_NUMBER_MATCH_M = 80.0     # along the lap, apex to numbered corner
 _APEX_WINDOW_M = 40.0
 _BRAKE_SCAN_BACK_M = 300.0
 _GAIN_AHEAD_M = 60.0
@@ -160,23 +167,60 @@ def _braking_point_backward_scan(
     return None
 
 
-def _match_corner_number(
-    apex_x: Optional[float], apex_y: Optional[float],
-    circuit_corners: List[Dict[str, Any]], radius: float = _CORNER_NUMBER_MATCH_RADIUS,
-) -> Optional[int]:
-    if apex_x is None or apex_y is None or not circuit_corners:
-        return None
-    best_num = None
-    best_dist = radius
+def _lap_frame(trace: pd.DataFrame, length_m: float) -> pd.DataFrame:
+    """A lap trace as ``Distance/Time/Speed/Brake/X/Y``, scaled to ``length_m``."""
+    own_length = float(trace["d"].iloc[-1])
+    return pd.DataFrame({
+        "Distance": trace["d"].astype(float) * (length_m / own_length),
+        "Time": trace["t"].astype(float),
+        "Speed": trace["speed"].astype(float),
+        "Brake": trace["brake"].astype(float),
+        "X": trace["x"].astype(float),
+        "Y": trace["y"].astype(float),
+    })
+
+
+def place_corners_on_lap(
+    distance: np.ndarray, x: np.ndarray, y: np.ndarray, circuit_corners: List[Dict[str, Any]],
+) -> Dict[int, float]:
+    """``{corner number: metres along this lap}`` for the circuit's numbered corners."""
+    known = ~(np.isnan(x) | np.isnan(y))
+    if not np.any(known):
+        return {}
+    # The lap is sampled every 10-20 m; fill it in so the nearest point is not a sample away.
+    grid = np.linspace(float(distance[0]), float(distance[-1]), 4 * len(distance))
+    gx = np.interp(grid, distance[known], x[known])
+    gy = np.interp(grid, distance[known], y[known])
+    placed: Dict[int, float] = {}
     for c in circuit_corners:
-        cx, cy, num = c.get("x"), c.get("y"), c.get("number")
-        if cx is None or cy is None or num is None:
+        cx, cy, number = c.get("x"), c.get("y"), c.get("number")
+        if cx is None or cy is None or number is None:
             continue
-        d = ((apex_x - cx) ** 2 + (apex_y - cy) ** 2) ** 0.5
-        if d < best_dist:
-            best_dist = d
-            best_num = int(num)
-    return best_num
+        away = np.hypot(gx - float(cx), gy - float(cy))
+        i = int(np.argmin(away))
+        if away[i] <= _CORNER_ON_TRACK_RADIUS:
+            placed[int(number)] = float(grid[i])
+    return placed
+
+
+def number_apexes(apexes: List[float], placed: Dict[int, float]) -> List[Optional[int]]:
+    """A corner number per apex: the nearest along the lap, each number used once.
+
+    Closest pairs are settled first, so of two apexes near one corner the nearer
+    gets its number and the other takes the next nearest, or ``None``.
+    """
+    pairs = sorted(
+        (abs(apex - at), i, number)
+        for i, apex in enumerate(apexes) for number, at in placed.items()
+        if abs(apex - at) <= _CORNER_NUMBER_MATCH_M
+    )
+    numbers: List[Optional[int]] = [None] * len(apexes)
+    used = set()
+    for _gap, i, number in pairs:
+        if numbers[i] is None and number not in used:
+            numbers[i] = number
+            used.add(number)
+    return numbers
 
 
 def build_payload_from_parts(
@@ -203,24 +247,17 @@ def build_payload_from_parts(
 
     corners = detect_corners(f1[['Distance', 'Speed']])
 
-    circuit_corners = circuit_info.get('corners') if circuit_info else None
+    circuit_corners = (circuit_info or {}).get('corners') or []
+    placed = {}
+    if circuit_corners and 'X' in f1.columns and 'Y' in f1.columns:
+        placed = place_corners_on_lap(
+            dist1, f1['X'].to_numpy(dtype=float), f1['Y'].to_numpy(dtype=float), circuit_corners
+        )
+    numbers = number_apexes([c["distance_m"] for c in corners], placed)
 
     corner_records: List[Dict[str, Any]] = []
-    for i, corner in enumerate(corners, start=1):
+    for corner, number in zip(corners, numbers):
         apex = corner["distance_m"]
-
-        apex_x = _nearest_value(dist1, f1['X'].to_numpy(dtype=float), apex) if 'X' in f1.columns else None
-        apex_y = _nearest_value(dist1, f1['Y'].to_numpy(dtype=float), apex) if 'Y' in f1.columns else None
-
-        number = None
-        if circuit_corners and apex_x is not None and apex_y is not None:
-            # Telemetry X/Y and the circuit JSON's corner positions are already
-            # in the same raw (unrotated) coordinate frame -- `rotation` is a
-            # map-display orientation angle (see telemetry_track_map.py),
-            # not a transform needed before comparing raw positions.
-            number = _match_corner_number(apex_x, apex_y, circuit_corners)
-        if number is None:
-            number = i
 
         min_speed_1 = _min_speed_near(dist1, speed1, apex)
         min_speed_2 = _min_speed_near(dist2, speed2, apex)
@@ -238,7 +275,8 @@ def build_payload_from_parts(
             "min_speed_kmh": {tla1: min_speed_1, tla2: min_speed_2},
             "braking_point_m": {tla1: braking_point_1},
             "delta_gain_s": delta_gain,
-            "beneficiary": (tla2 if (delta_gain or 0) > 0 else tla1) if delta_gain is not None else None,
+            # delta = t2 - t1: when it grows through the corner, driver1 gained.
+            "beneficiary": (tla1 if delta_gain > 0 else tla2) if delta_gain is not None else None,
         })
 
     corner_records.sort(key=lambda c: c["apex_distance_m"])
@@ -255,11 +293,14 @@ def build_payload_from_parts(
         tla2: [{"dist_m": float(dist2[i]), "speed_kmh": float(speed2[i])} for i in idx2],
     }
 
+    color1, color2 = pair_colors(
+        driver_api_color(tla1, team1, y), driver_api_color(tla2, team2, y), team2
+    )
     return {
         "driver1": tla1,
         "driver2": tla2,
-        "driver1_color": get_driver_color(tla1),
-        "driver2_color": get_driver_color(tla2),
+        "driver1_color": color1,
+        "driver2_color": color2,
         "same_team": bool(team1 and team2 and team1 == team2),
         "delta_series": delta_series,
         "speed_series": speed_series,
@@ -278,14 +319,15 @@ def _build_payload(
     num1 = _resolve_driver_num(driver_codes, tla1, year, identifier, session)
     num2 = _resolve_driver_num(driver_codes, tla2, year, identifier, session)
 
-    df1 = get_fastest_lap_telemetry(base_url, client, num1, channels=_CHANNELS, store=store)
-    df2 = get_fastest_lap_telemetry(base_url, client, num2, channels=_CHANNELS, store=store)
-    if df1.empty or df2.empty:
-        missing = tla1 if df1.empty else tla2
+    lap1, lap2 = load_lap(store, num1), load_lap(store, num2)
+    if lap1 is None or lap2 is None:
+        missing = tla1 if lap1 is None else tla2
         raise DataNotAvailableError(
             year=year, gp=identifier, session=session, source="livetiming",
             reason=f"No fastest-lap telemetry available for {missing.upper()}",
         )
+    length_m = float(lap1["trace"]["d"].iloc[-1])
+    df1, df2 = _lap_frame(lap1["trace"], length_m), _lap_frame(lap2["trace"], length_m)
 
     drivers = store.driver_list()
     team1 = drivers.get(num1, {}).get("team")
@@ -297,6 +339,10 @@ def _build_payload(
         df1, df2, tla1.upper(), tla2.upper(), circuit_info, team1, team2,
         year, store.event_name, session,
     )
+
+
+def _corner_label(corner: Dict[str, Any]) -> str:
+    return "–" if corner.get("number") is None else str(corner["number"])
 
 
 class CornerDuelData:
@@ -393,7 +439,7 @@ class CornerDuelPlot:
         for corner in corners:
             apex = corner["apex_distance_m"]
             ax.axvline(apex, color="#555555", linestyle=":", linewidth=1.0, zorder=1)
-            ax.annotate(str(corner["number"]), (apex, 1.0), xycoords=("data", "axes fraction"),
+            ax.annotate(_corner_label(corner), (apex, 1.0), xycoords=("data", "axes fraction"),
                         ha="center", va="bottom", fontsize=9, color="#aaaaaa")
 
         ax.set_ylabel("Speed (km/h)")
@@ -425,11 +471,13 @@ class CornerDuelPlot:
             ax.set_yticks([])
             return
 
-        labels = [str(c["number"]) for c in corners]
+        labels = [_corner_label(c) for c in corners]
+        slots = range(len(corners))
         gains = [c["delta_gain_s"] if c["delta_gain_s"] is not None else 0.0 for c in corners]
-        colors = [color2 if (c.get("delta_gain_s") or 0) > 0 else color1 for c in corners]
+        colors = [color2 if c.get("beneficiary") == tla2 else color1 for c in corners]
 
-        ax.bar(labels, gains, color=colors, edgecolor="#0d0d0d")
+        ax.bar(slots, gains, color=colors, edgecolor="#0d0d0d")
+        ax.set_xticks(slots, labels)
         ax.axhline(0, color="#888888", linewidth=1.0)
         ax.set_xlabel("Corner")
         ax.set_ylabel("Delta gain (s)")

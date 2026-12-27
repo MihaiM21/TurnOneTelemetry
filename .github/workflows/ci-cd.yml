@@ -84,6 +84,8 @@ jobs:
             src/ingestion/openf1_streams.py \
             src/repositories/circuit_layouts.py \
             src/repositories/season_calendars.py \
+            src/repositories/result_validity.py \
+            src/ingestion/ergast_client.py \
             src/api/routers/admin_circuits.py \
             src/api/routers/admin_social.py \
             src/workers/social_pack.py \

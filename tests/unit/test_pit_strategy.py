@@ -55,66 +55,56 @@ def test_data_call_rejects_qualifying():
 # ----------------------------------------------------------------------
 # Undercut math — hand-computed scenario
 # ----------------------------------------------------------------------
-def test_undercut_worked_hand_computed():
-    """Attacker A (num 1) chases defender B (num 2), pits earlier, jumps ahead.
+def _stop(num, lap, **over):
+    return {"driver": f"D{num}", "num": num, "team": f"Team{num}", "lap": lap, "stop_n": 1,
+            "pit_lane_time_s": 22.0, "compound_in": "MEDIUM", "compound_out": "HARD",
+            "under_sc": False, "drive_through": False, **over}
 
-    Cumulative times (end of lap):
-      lap 9 : A=900.0, B=898.0  -> gap_before = A - B = +2.0 (B ahead)
-      A pits on lap 10 (slow out-lap), B pits on lap 12.
-      lap 13: A=1181.0, B=1182.0 -> gap_after = A - B = -1.0 (A ahead)
-      gain = gap_before - gap_after = 2.0 - (-1.0) = 3.0 ; worked (A ends ahead)
+
+def _undercut_race():
+    """A (num 1) runs 2 s behind B (num 2), stops first and comes out ahead.
+
+    Laps are 100 s. A stop costs 2 s on the in-lap and 18 s on the out-lap; the fresh
+    tyre is worth 1 s a lap. A comes in after 10 laps, B after 12:
+
+      lap       10    11    12    13    14
+      A         100   102   118   99    98
+      B         100   100   100   102   118
+      A - B     +2    +4    +22   +19   -1
     """
-    # A: 100/lap for laps 1..9 -> cum(9)=900; laps 10..13 sum=281 -> cum(13)=1181.
-    a_times = [(lap, 100.0) for lap in range(1, 10)]
-    a_times += [(10, 110.0), (11, 57.0), (12, 57.0), (13, 57.0)]
+    a = [(lap, 100.0) for lap in range(1, 11)] + [(11, 102.0), (12, 118.0), (13, 99.0), (14, 98.0), (15, 99.0)]
+    b = [(lap, 100.0) for lap in range(1, 13)] + [(13, 102.0), (14, 118.0), (15, 99.0)]
+    a[0] = (1, 102.0)
+    return {"1": _lap_records(a), "2": _lap_records(b)}
 
-    # B: cum(9)=898 -> laps 1..9 sum 898. cum(13)=1182 -> laps10..13 sum=284.
-    b_times = [(lap, 898.0 / 9) for lap in range(1, 10)]
-    b_times += [(10, 100.0), (11, 100.0), (12, 27.0), (13, 57.0)]  # sum=284 -> cum13=1182
 
-    lap_times = {"1": _lap_records(a_times), "2": _lap_records(b_times)}
-    drivers = _drivers("1", "2")
-
-    stops = [
-        {"driver": "D1", "num": "1", "team": "Team1", "lap": 10, "stop_n": 1,
-         "pit_lane_time_s": 22.0, "compound_in": "MEDIUM", "compound_out": "HARD",
-         "under_sc": False, "drive_through": False},
-        {"driver": "D2", "num": "2", "team": "Team2", "lap": 12, "stop_n": 1,
-         "pit_lane_time_s": 23.0, "compound_in": "MEDIUM", "compound_out": "HARD",
-         "under_sc": False, "drive_through": False},
-    ]
-
-    undercuts = ps._build_undercuts(stops, lap_times, drivers)
+def test_undercut_worked_hand_computed():
+    undercuts = ps._build_undercuts([_stop("1", 10), _stop("2", 12)], _undercut_race(), _drivers("1", "2"))
     assert len(undercuts) == 1
     uc = undercuts[0]
-    assert uc["attacker"] == "D1"
-    assert uc["defender"] == "D2"
-    assert uc["lap"] == 10
+    assert (uc["attacker"], uc["defender"], uc["lap"]) == ("D1", "D2", 10)
     assert uc["gap_before_s"] == pytest.approx(2.0, abs=1e-6)
+    # Measured at the end of B's out-lap. A lap earlier it still read +19 s: A's stop alone.
     assert uc["gap_after_s"] == pytest.approx(-1.0, abs=1e-6)
     assert uc["gain_s"] == pytest.approx(3.0, abs=1e-6)
     assert uc["worked"] is True
 
 
+def test_out_lap_comes_from_the_pit_out_flag():
+    records = [{"lap": 12, "pit_out": True}, {"lap": 13}, {"lap": 14}, {"lap": 15, "pit_out": True}]
+    assert ps._out_lap(12, records) == 15
+    assert ps._out_lap(12, []) == 14
+
+
+def test_undercut_excluded_when_the_attacker_stops_again():
+    stops = [_stop("1", 10), _stop("1", 13, stop_n=2), _stop("2", 12)]
+    assert ps._build_undercuts(stops, _undercut_race(), _drivers("1", "2")) == []
+
+
 def test_undercut_excluded_when_under_sc():
     """Same geometry, but the attacker's stop is under SC -> no undercut pair."""
-    a_times = [(lap, 100.0) for lap in range(1, 10)]
-    a_times += [(10, 110.0), (11, 57.0), (12, 57.0), (13, 57.0)]
-    b_times = [(lap, 898.0 / 9) for lap in range(1, 10)]
-    b_times += [(10, 100.0), (11, 100.0), (12, 27.0), (13, 57.0)]
-    lap_times = {"1": _lap_records(a_times), "2": _lap_records(b_times)}
-    drivers = _drivers("1", "2")
-
-    stops = [
-        {"driver": "D1", "num": "1", "team": "Team1", "lap": 10, "stop_n": 1,
-         "pit_lane_time_s": 22.0, "compound_in": "MEDIUM", "compound_out": "HARD",
-         "under_sc": True, "drive_through": False},
-        {"driver": "D2", "num": "2", "team": "Team2", "lap": 12, "stop_n": 1,
-         "pit_lane_time_s": 23.0, "compound_in": "MEDIUM", "compound_out": "HARD",
-         "under_sc": False, "drive_through": False},
-    ]
-
-    assert ps._build_undercuts(stops, lap_times, drivers) == []
+    stops = [_stop("1", 10, under_sc=True), _stop("2", 12)]
+    assert ps._build_undercuts(stops, _undercut_race(), _drivers("1", "2")) == []
 
 
 def test_undercut_outside_window_excluded():

@@ -23,8 +23,10 @@ import gzip
 import json
 import os
 import re
+import threading
+from concurrent.futures import Future
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Dict, Optional
 
 import gridfs
 
@@ -44,6 +46,76 @@ def _bucket() -> gridfs.GridFS:
 
 def _filename(year: int, round_nr: Any, session: str, stream_name: str) -> str:
     return f"{year}_{round_nr}_{session}:{stream_name}"
+
+
+# --------------------------------------------------------------------------- decoding
+#
+# A decoded race CarData is ~55 MB of JSON. ``json.loads`` turns it into objects in one
+# C call that never lets go of the GIL, so the whole server -- the event loop included --
+# stood still for a second or more per stream, and a few telemetry requests at once
+# starved every other endpoint. Hence: decode entry by entry, a couple of streams at a
+# time, and once for all the requests that want the same stream at the same moment.
+_BIG_STREAM_BYTES = 4 * 1024 * 1024
+_DECODE_SLOTS = threading.BoundedSemaphore(2)
+_IN_FLIGHT: Dict[Any, "Future[Any]"] = {}
+_IN_FLIGHT_LOCK = threading.Lock()
+_JSON_GAP = re.compile(r"[ \t\n\r]*")
+
+
+def _loads_by_entry(text: str) -> Any:
+    """``json.loads(text)``, but a big top-level array is decoded one element at a time.
+
+    Same result; between elements other threads get to run.
+    """
+    pos = _JSON_GAP.match(text, 0).end()
+    if len(text) < _BIG_STREAM_BYTES or text[pos:pos + 1] != "[":
+        return json.loads(text)
+    decode = json.JSONDecoder().raw_decode
+    out: list = []
+    pos = _JSON_GAP.match(text, pos + 1).end()
+    if text[pos:pos + 1] == "]":
+        return out
+    while True:
+        item, pos = decode(text, pos)
+        out.append(item)
+        pos = _JSON_GAP.match(text, pos).end()
+        if text[pos:pos + 1] == "]":
+            return out
+        if text[pos:pos + 1] != ",":
+            raise ValueError(f"malformed array at {pos}")
+        pos = _JSON_GAP.match(text, pos + 1).end()
+
+
+def _shared(key: Any, load: Callable[[], Any]) -> Any:
+    """``load()``, run once for every caller that asks for ``key`` while it is running.
+
+    Nothing is kept afterwards: a decoded stream takes hundreds of megabytes. Callers
+    treat streams as read-only, as they already must with ``SessionDataStore``'s cache.
+    """
+    with _IN_FLIGHT_LOCK:
+        future = _IN_FLIGHT.get(key)
+        owner = future is None
+        if owner:
+            future = _IN_FLIGHT[key] = Future()
+    if not owner:
+        return future.result()
+    try:
+        future.set_result(load())
+    except BaseException as exc:
+        future.set_exception(exc)
+        raise
+    finally:
+        with _IN_FLIGHT_LOCK:
+            _IN_FLIGHT.pop(key, None)
+    return future.result()
+
+
+def _decode(blob: bytes) -> Any:
+    raw = gzip.decompress(blob)
+    if len(raw) < _BIG_STREAM_BYTES:
+        return json.loads(raw.decode("utf-8"))
+    with _DECODE_SLOTS:
+        return _loads_by_entry(raw.decode("utf-8"))
 
 
 def get_raw_stream(
@@ -70,7 +142,7 @@ def get_raw_stream(
         grid_out = _bucket().find_one(query)
         if grid_out is None:
             return None
-        return json.loads(gzip.decompress(grid_out.read()).decode("utf-8"))
+        return _shared((name, source), lambda: _decode(grid_out.read()))
     except Exception as exc:  # fail open — a cache read can never break the caller
         logger.debug("raw_stream_cache read skipped (%s): %s", name, exc)
         return None

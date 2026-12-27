@@ -93,17 +93,16 @@ def test_running_best_minute_offset_from_t0():
 # ----------------------------------------------------------------------
 # Weather series: bad values and empty stream
 # ----------------------------------------------------------------------
-def test_weather_series_drops_bad_values():
+def test_weather_series_bad_or_silent_readings_are_none():
     entries = [
         _weather_entry("00:01:00.000", "35.2"),
         _weather_entry("00:02:00.000", "not-a-number"),
         _weather_entry("00:03:00.000", None),
         _weather_entry("00:04:00.000", "36.0"),
+        _weather_entry("00:05:00.000", "0"),   # sensor dropout, as published
     ]
     series = te._weather_series(entries, t0=0.0)
-    assert len(series) == 2
-    assert series[0]["track_temp"] == pytest.approx(35.2)
-    assert series[1]["track_temp"] == pytest.approx(36.0)
+    assert [p["track_temp"] for p in series] == [35.2, None, None, 36.0, None]
 
 
 def test_weather_series_empty_stream_returns_empty_list():

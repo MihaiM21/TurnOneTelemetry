@@ -16,6 +16,9 @@ different ``gp_id``s are the signature of the bug.
   :class:`~src.services.storage_cleanup.CleanupScope`-shaped dict, so the operator
   feeds it to ``/api/admin/storage/preview`` and then ``/purge`` and lets the
   backfill regenerate the rows from the correct session;
+* **copied sessions** -- sessions whose qualifying results share most laps with
+  another event's, even if the rows were since re-sorted or re-coloured. The API
+  already refuses their unverified rows (:mod:`src.repositories.result_validity`);
 * **unknown gp_ids** -- stored events the season calendar has no event for (an
   old spelling of a name, a cancelled round);
 * **provenance coverage** -- how many stored rows record the livetiming session
@@ -28,6 +31,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from src.core.logging import get_logger
+from src.repositories.result_validity import StoredClassification, find_copied_sessions, lap_fingerprint
 
 logger = get_logger(__name__)
 
@@ -36,9 +40,18 @@ logger = get_logger(__name__)
 MIN_PAYLOAD_CHARS = 60
 
 
+def _without_colours(data: Any) -> Any:
+    """``data`` minus its colour fields: palette updates rewrite them, so two copies can differ there."""
+    if isinstance(data, dict):
+        return {k: _without_colours(v) for k, v in data.items() if not str(k).lower().endswith("color")}
+    if isinstance(data, list):
+        return [_without_colours(v) for v in data]
+    return data
+
+
 def _payload_hash(data: Any) -> str:
     return hashlib.sha256(
-        json.dumps(data, sort_keys=True, default=str, separators=(",", ":")).encode("utf-8")
+        json.dumps(_without_colours(data), sort_keys=True, default=str, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
 
 
@@ -98,12 +111,25 @@ def audit_year(year: int, gps: List[Dict[str, Any]]) -> Dict[str, Any]:
         })
 
     known = _calendar_gp_ids(year)
+    order = {gp_id: n for n, gp_id in enumerate(known or {})}
+    copies = find_copied_sessions(
+        StoredClassification(gp["gp_id"], str(session.get("session_type")), order[gp["gp_id"]],
+                             lap_fingerprint(entry.get("data")), bool(entry.get("source")))
+        for gp in gps if gp.get("gp_id") in order
+        for session in gp.get("sessions") or []
+        for entry in session.get("data") or []
+        if entry.get("data_type") == "qualifying_results"
+    )
     unknown = sorted(stored_gp_ids - set(known)) if known is not None else []
 
     return {
         "year": year,
         "gp_documents": len(gps),
         "duplicates": duplicates,
+        "copied_sessions": [
+            {"gp_id": gp_id, "session": session_type, "copied_from": original}
+            for (gp_id, session_type), original in sorted(copies.items())
+        ],
         "unknown_gp_ids": unknown,
         "calendar_available": known is not None,
         "entries_with_source": verified,

@@ -212,26 +212,93 @@ def test_braking_point_backward_scan_respects_scan_back_window():
 
 
 # ----------------------------------------------------------------------
-# _match_corner_number
+# Corner numbers
 # ----------------------------------------------------------------------
-def test_match_corner_number_within_radius():
-    circuit_corners = [
-        {"number": 1, "x": 100.0, "y": 100.0},
-        {"number": 2, "x": 500.0, "y": 500.0},
-    ]
-    num = cd._match_corner_number(110.0, 105.0, circuit_corners, radius=150.0)
-    assert num == 1
+def test_corners_are_placed_along_the_lap():
+    distance = np.linspace(0.0, 1000.0, 60)
+    x, y = distance * 10.0, np.zeros_like(distance)      # a straight, in tenths of a metre
+    placed = cd.place_corners_on_lap(distance, x, y, [
+        {"number": 1, "x": 3000.0, "y": 60.0},
+        {"number": 2, "x": 7000.0, "y": 5000.0},         # 500 m off this lap's path
+        {"number": None, "x": 100.0, "y": 0.0},
+    ])
+    assert placed == {1: pytest.approx(300.0, abs=5.0)}
 
 
-def test_match_corner_number_outside_radius_returns_none():
-    circuit_corners = [{"number": 1, "x": 100.0, "y": 100.0}]
-    num = cd._match_corner_number(1000.0, 1000.0, circuit_corners, radius=150.0)
-    assert num is None
+def test_apex_away_from_the_marker_still_gets_its_number():
+    """Yas Marina: the slowest point of T9 is 36 m before its marker."""
+    placed = {4: 1030.0, 8: 2878.0, 9: 3693.0, 14: 4549.0}
+    assert cd.number_apexes([3657.0, 4515.7], placed) == [9, 14]
 
 
-def test_match_corner_number_no_circuit_data():
-    assert cd._match_corner_number(1.0, 1.0, []) is None
-    assert cd._match_corner_number(None, None, [{"number": 1, "x": 0, "y": 0}]) is None
+def test_unmatched_apex_has_no_number_and_none_is_used_twice():
+    placed = {8: 2000.0}
+    assert cd.number_apexes([1990.0, 2040.0, 2600.0], placed) == [8, None, None]
+    assert cd.number_apexes([500.0], {}) == [None]
+
+
+# ----------------------------------------------------------------------
+# Whole payload from synthetic telemetry
+# ----------------------------------------------------------------------
+def _trace(lap_time, sample_times):
+    """A lap with one slow corner, sampled at irregular ~4 Hz times like CarData."""
+    from src.services.analysis.v2._lap_duel_core import build_lap_trace
+
+    speed = 220.0 - 120.0 * np.exp(-((sample_times / lap_time - 0.5) * 12) ** 2)
+    car = pd.DataFrame({"Time": sample_times, "2": speed, "5": np.zeros_like(speed)})
+    pos = pd.DataFrame({"Time": sample_times, "X": sample_times * 100.0, "Y": np.zeros_like(speed)})
+    return build_lap_trace(car, pos, 0.0, lap_time)
+
+
+def _irregular_times(lap_time, seed):
+    rng = np.random.default_rng(seed)
+    return np.concatenate([[0.0], np.cumsum(rng.uniform(0.16, 0.36, 2000))])
+
+
+def test_delta_is_continuous_and_ends_at_the_lap_time_gap():
+    laps = []
+    for lap_time, seed in ((90.0, 1), (90.4, 2)):
+        times = _irregular_times(lap_time, seed)
+        laps.append(_trace(lap_time, times[times <= lap_time + 1.0]))
+    length = float(laps[0]["d"].iloc[-1])
+    payload = cd.build_payload_from_parts(
+        cd._lap_frame(laps[0], length), cd._lap_frame(laps[1], length), "VER", "HAM", None,
+        "Red Bull Racing", "Ferrari", 2026, "Test GP", "Q",
+    )
+    delta = np.array([p["delta_s"] for p in payload["delta_series"]])
+    assert delta[-1] == pytest.approx(0.4, abs=1e-6)
+    assert np.max(np.abs(np.diff(delta))) < 0.05      # the nearest-sample distance gave steps up to 0.4 s
+
+
+def test_beneficiary_is_the_driver_who_gained():
+    """delta = t2 - t1, so a delta that grows through the corner is time won by driver1."""
+    distance = np.linspace(0, 1000, 200)
+    speed = np.full(200, 300.0)
+    dip = np.abs(distance - 500) < 60
+    speed[dip] = 150.0 + 150.0 * ((distance[dip] - 500) / 60) ** 2
+    base = {"Distance": distance, "Speed": speed, "Brake": np.zeros(200), "X": distance, "Y": np.zeros(200)}
+    quick = pd.DataFrame({**base, "Time": distance / 50.0})
+    slow = pd.DataFrame({**base, "Time": distance / 50.0 + 0.3 * (distance > 480)})   # loses 0.3 s at the corner
+
+    def corner(df1, df2):
+        return cd.build_payload_from_parts(
+            df1, df2, "VER", "NOR", None, "Red Bull Racing", "McLaren", 2025, "Test GP", "Q")["corners"][0]
+
+    assert corner(quick, slow)["delta_gain_s"] == pytest.approx(0.3, abs=0.01)
+    assert corner(quick, slow)["beneficiary"] == "VER"
+    assert corner(slow, quick)["beneficiary"] == "NOR"
+
+
+def test_bars_and_labels_render_with_an_unnumbered_corner(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    corner = {"apex_distance_m": 500.0, "min_speed_kmh": {}, "braking_point_m": {}, "delta_gain_s": 0.1,
+              "beneficiary": "VER"}
+    payload = {
+        "driver1": "VER", "driver2": "HAM", "driver1_color": "#3671C6", "driver2_color": "#E80020",
+        "delta_series": [{"distance": 0.0, "delta_s": 0.0}, {"distance": 1000.0, "delta_s": 0.1}],
+        "corners": [{**corner, "number": None}, {**corner, "number": None, "apex_distance_m": 700.0}],
+    }
+    assert cd.CornerDuelPlot._render(payload, 2026, "Test GP", "Q").endswith(".png")
 
 
 # ----------------------------------------------------------------------

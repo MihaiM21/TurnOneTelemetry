@@ -10,6 +10,7 @@ import threading
 from dotenv import load_dotenv
 import numpy as np
 from src.core.logging import get_logger
+from src.repositories.result_validity import compute_revision, entry_is_usable
 
 # Load environment variables
 load_dotenv()
@@ -305,6 +306,9 @@ class MongoDBManager:
             }
             if source:
                 data_entry["source"] = source
+            revision = compute_revision(data_type)
+            if revision > 1:
+                data_entry["rev"] = revision
 
             if session_index is not None:
                 # Session exists, check if data_type exists
@@ -403,8 +407,11 @@ class MongoDBManager:
             year: Optional year to specify collection. If None, extracts from gp_id
             expect_source: Livetiming session path the caller is asking about. An entry
                 recorded for a *different* session is treated as a miss; entries written
-                before provenance existed carry no source and are served (the mapping
-                audit is what finds poisoned legacy rows).
+                before provenance existed carry no source and are served, unless their
+                session is known to hold another event's laps.
+
+        An entry computed by a superseded calculation is a miss as well; both rules live
+        in :mod:`src.repositories.result_validity`.
 
         Returns:
             Session data or None if not found
@@ -439,6 +446,9 @@ class MongoDBManager:
                             logger.warning(
                                 "Ignoring %s for %s %s: stored for %s, requested %s",
                                 data_type, gp_id, session_type, stored_source, expect_source)
+                            return None
+                        if not entry_is_usable(session, data_entry):
+                            logger.info("Ignoring outdated or copied %s for %s %s", data_type, gp_id, session_type)
                             return None
                         return data_entry.get('data')
                 return None

@@ -8,8 +8,8 @@ from src.services.plotting import output as dirOrg
 from src.services.plotting import theme as setup_theme
 from src.repositories.plots import store_data_dict_to_mongo, get_plot_data_from_mongo
 from src.ingestion.static_client import F1StaticClient
-from src.services.plotting.colors import get_driver_color
-from src.services.analysis.v2._helpers import build_session_store, parse_f1_time
+from src.services.plotting.colors import driver_api_color
+from src.services.analysis.v2._helpers import build_session_store, get_driver_team_from_list, parse_f1_time
 from src.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -188,7 +188,8 @@ def process_speed_distribution_data(y: int, identifier: Union[int, str], e: str,
     df_telemetry = extract_telemetry_pandas(base_url, client, drv_num, start_t, end_t, store=store)
     if df_telemetry.empty: return None, None
     
-    color = get_driver_color(target_tla)
+    team = get_driver_team_from_list(base_url, client).get(str(drv_num), {}).get('team')
+    color = driver_api_color(target_tla, team, y)
     df_telemetry['Driver'] = target_tla
     df_telemetry['Color'] = color
     data_list = df_telemetry.to_dict('records')

@@ -40,7 +40,7 @@ from src.core.exceptions import DataNotAvailableError
 from src.core.logging import get_logger
 from src.services.analysis.base import cached_or_generate
 from src.services.analysis.v2._helpers import assert_session_type, parse_f1_time
-from src.services.analysis.v2._race_helpers import extract_lap_times
+from src.services.analysis.v2._race_helpers import extract_lap_times, sensor_temperature
 from src.services.analysis.v2.session_store import SessionDataStore
 from src.services.plotting.canvas import add_legacy_watermark
 from src.services.plotting import colors as colors_module
@@ -126,7 +126,7 @@ def _session_start_ts(lap_times: Dict[str, List[Dict[str, Any]]]) -> float:
 def _weather_series(entries: List[Dict[str, Any]], t0: float) -> List[Dict[str, Any]]:
     """Parse ``WeatherData`` entries into ``[{minute, track_temp}, ...]``.
 
-    Never raises: bad/missing values are dropped, and an empty/unavailable
+    ``track_temp`` is ``None`` while the sensor was silent. Never raises: an empty/unavailable
     stream simply yields an empty list (the plot renders without the overlay).
     """
     series: List[Dict[str, Any]] = []
@@ -135,13 +135,8 @@ def _weather_series(entries: List[Dict[str, Any]], t0: float) -> List[Dict[str, 
             continue
         ts_raw = entry.get("_timestamp", entry.get("T", ""))
         ts = parse_f1_time(ts_raw)
-        track_temp_raw = entry.get("TrackTemp")
-        try:
-            track_temp = float(track_temp_raw)
-        except (TypeError, ValueError):
-            continue
         minute = (ts - t0) / 60.0
-        series.append({"minute": round(minute, 3), "track_temp": track_temp})
+        series.append({"minute": round(minute, 3), "track_temp": sensor_temperature(entry.get("TrackTemp"))})
     series.sort(key=lambda r: r["minute"])
     return series
 

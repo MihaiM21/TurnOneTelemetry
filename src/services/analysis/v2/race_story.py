@@ -3,7 +3,7 @@ Race Story Timeline (V2, livetiming-backed). Flagship "gem" feature.
 
 Tells the story of a race in a single shareable plot: gap-to-leader traces for
 the top finishers (same math as ``race_gaps`` leader mode, built on the shared
-``cumtime_by_lap`` helper), pit-stop markers colored by fitted compound,
+``race_clock_by_lap`` helper), pit-stop markers colored by fitted compound,
 Safety Car / VSC / Red-flag shading, and numbered annotation chips calling out
 the key moments — lead changes, retirements, and penalties.
 
@@ -47,12 +47,12 @@ from src.core.logging import get_logger
 from src.services.analysis.base import cached_or_generate
 from src.services.analysis.v2._helpers import RACE_SESSIONS, assert_session_type, extract_stints_from_data
 from src.services.analysis.v2._race_helpers import (
-    cumtime_by_lap,
     extract_lap_times,
     extract_pit_stops,
     extract_positions_by_lap,
     extract_race_control_events,
     get_track_status_periods,
+    race_clock_by_lap,
 )
 from src.services.analysis.v2.session_store import SessionDataStore
 from src.services.plotting import canvas
@@ -111,10 +111,9 @@ def _build_gap_series(
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Per-driver ``[{lap, gap_s}]`` gap-to-leader series.
 
-    ``gap_s`` is the driver's cumulative time minus the per-lap leader's
-    (minimum) cumulative time, so the leader always sits at ``0``. Laps inside
-    a RED track-status period get ``gap_s = None`` so the plotted line breaks
-    across the stoppage rather than drawing a misleading straight segment.
+    ``gap_s`` is how long after the first car the driver completed the lap, so the
+    leader always sits at ``0``. Laps inside a RED track-status period get
+    ``gap_s = None`` so the plotted line breaks across the stoppage rather than drawing a misleading straight segment.
     """
     if not cum:
         return {}
@@ -260,7 +259,7 @@ def build_payload_from_parts(
     race_control_events: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
     """Assemble the full race-story payload from already-extracted parts."""
-    cum = cumtime_by_lap(lap_times)
+    cum = race_clock_by_lap(lap_times)
     if not cum:
         return {"drivers": [], "key_moments": [], "track_status_periods": periods}
 
@@ -307,7 +306,7 @@ def build_payload_from_parts(
         driver_payload.append({
             "driver": tla_by_num.get(num, num),
             "team": info.get("team", "Unknown"),
-            "color": get_team_color(info.get("team", "Unknown")),
+            "color": info.get("color") or get_team_color(info.get("team", "Unknown")),
             "finish_rank": rank,
             "laps": laps,
             "pit_stops": _pit_laps(num),

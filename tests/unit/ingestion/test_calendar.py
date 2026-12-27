@@ -236,3 +236,43 @@ def test_snapshot_round_trip_keeps_aware_datetimes(tmp_path, monkeypatch):
     loaded = cal.load_snapshot(2026)
     assert loaded[0]["sessions"][0]["startTime"].tzinfo is not None
     assert loaded[0]["grandPrix"] == "Round Trip Grand Prix"
+
+
+# --------------------------------------------------------------------------- clock changes
+
+def _venue_session(circuit_key, start, offset):
+    index = {"Meetings": [{
+        "Key": 1, "Name": "Test Grand Prix", "Circuit": {"Key": circuit_key, "ShortName": "Test"},
+        "Sessions": [{"Name": "S", "StartDate": start, "EndDate": start, "GmtOffset": offset}],
+    }]}
+    return cal.adapt_livetiming_index(index)[0]["sessions"][0]["startTime"].strftime("%Y-%m-%dT%H:%MZ")
+
+
+@pytest.mark.parametrize("start,expected", [
+    ("2027-04-02T12:30:00", "2027-04-02T01:30Z"),   # Practice 1, still on summer time
+    ("2027-04-03T16:00:00", "2027-04-03T05:00Z"),   # Qualifying
+    ("2027-04-04T15:00:00", "2027-04-04T05:00Z"),   # Race, after the clocks went back
+])
+def test_melbourne_2027_changes_clocks_during_the_weekend(start, expected):
+    """The feed gives all three days the race day's +10:00."""
+    assert _venue_session(10, start, "10:00:00") == expected
+
+
+def test_the_declared_offset_stands_outside_a_clock_change():
+    assert _venue_session(10, "2026-03-08T15:00:00", "11:00:00") == "2026-03-08T04:00Z"
+    # Livetiming reuses 149 (Jeddah) for Mugello 2020: the zone table must not win there.
+    assert _venue_session(149, "2020-09-11T11:00:00", "02:00:00") == "2020-09-11T09:00Z"
+    assert _venue_session(987654, "2026-06-07T15:00:00", "02:00:00") == "2026-06-07T13:00Z"
+
+
+def test_every_time_zone_in_the_overrides_exists():
+    zones = cal.load_overrides()["timezones"]
+    assert zones and all(cal._venue_timezone(key) is not None for key in zones)
+
+
+@pytest.mark.parametrize("name,number,expected", [
+    ("Practice 1", None, 1), ("Practice 3", None, 3), ("Free Practice 2", None, 2), ("Practice 2", 2, 2),
+    ("Practice 1", -1, 1), ("Qualifying", None, None), ("Race", -1, None), (None, None, None),
+])
+def test_session_number(name, number, expected):
+    assert cal.session_number(name, number) == expected

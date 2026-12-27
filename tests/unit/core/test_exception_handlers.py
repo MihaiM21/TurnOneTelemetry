@@ -24,6 +24,17 @@ def configured_app(app):
     def _uu():
         raise UpstreamUnavailableError(source="livetiming", reason="503")
 
+    @app.get("/_test/upstream-with-address")
+    def _uua():
+        raise UpstreamUnavailableError(
+            source="ergast", reason="429 Client Error: Too Many Requests for url: https://api.example.test/2026.json")
+
+    @app.get("/_test/data-with-address")
+    def _dnaa():
+        raise DataNotAvailableError(
+            year=2026, gp=5, session="R", source="livetiming",
+            reason="401 for https://proxy.example.test/x (F1_PROXY_BASE_URL + F1_PROXY_KEY)")
+
     @app.get("/_test/session-not-found")
     def _snf():
         raise SessionNotFoundError(year=2030, gp=99, session="R", reason="No such session")
@@ -60,3 +71,17 @@ def test_session_not_found_returns_404(configured_app):
     body = resp.json()
     assert body["error"] == "session_not_found"
     assert body["year"] == 2030
+
+
+@pytest.mark.parametrize("path", ["upstream-with-address", "data-with-address"])
+def test_upstream_addresses_do_not_reach_the_caller(configured_app, path):
+    with TestClient(configured_app) as c:
+        resp = c.get(f"/_test/{path}")
+    assert resp.status_code == 503
+    assert resp.json()["detail"]
+    assert "example.test" not in resp.text and "F1_PROXY" not in resp.text
+
+
+def test_a_readable_reason_is_kept(configured_app):
+    with TestClient(configured_app) as c:
+        assert c.get("/_test/data-not-available").json()["detail"] == "lag"

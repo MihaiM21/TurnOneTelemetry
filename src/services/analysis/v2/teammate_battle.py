@@ -151,7 +151,8 @@ def _driver_name(results_by_round: Dict[int, Dict[str, Dict[str, Any]]], driver:
 
 
 def build_payload_from_results(
-    race_results: List[Dict[str, Any]], quali_results: List[Dict[str, Any]]
+    race_results: List[Dict[str, Any]], quali_results: List[Dict[str, Any]],
+    year: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Assemble the teammate-battle payload from already-fetched season rows.
 
@@ -171,7 +172,7 @@ def build_payload_from_results(
 
         records.append({
             "team": team,
-            "color": colors_module.get_team_color(team),
+            "color": colors_module.get_team_color(team, year),
             "driver_a": driver_a,
             "driver_b": driver_b,
             "quali_h2h": quali_h2h,
@@ -186,7 +187,7 @@ def build_payload_from_results(
 def _build_payload(year: int) -> Dict[str, Any]:
     race_results = fetch_season_results(year, "race")
     quali_results = fetch_season_results(year, "qualifying")
-    return build_payload_from_results(race_results, quali_results)
+    return build_payload_from_results(race_results, quali_results, year)
 
 
 class TeammateBattleData:

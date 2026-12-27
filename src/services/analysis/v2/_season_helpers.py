@@ -194,46 +194,35 @@ def season_cached_or_generate(
     year: int, data_type: str, generator: Callable[[], Any]
 ) -> Any:
     """Cache season-wide payloads: Mongo (immutable) for past seasons, Redis
-    only (short TTL) for the current season. Fails open to ``generator()``.
+    only (short TTL) for the current season.
+
+    A cache that is down only costs the caching; an error from ``generator()`` is
+    the caller's to see. (Both used to share one ``except``, so a refusal by
+    Jolpica was answered by asking it for the whole season again.)
     """
     if year < _current_season_year():
-        try:
-            return cached_or_generate(
-                year=year, identifier="season", session="Season",
-                data_type=data_type, generator=generator, version="v2",
-            )
-        except Exception as exc:
-            logger.warning(
-                "season_cached_or_generate: Mongo path failed for %s/%s, "
-                "falling back to generator: %s", year, data_type, exc,
-            )
-            return generator()
+        return cached_or_generate(
+            year=year, identifier="season", session="Season",
+            data_type=data_type, generator=generator, version="v2",
+        )
 
     # Current season: Redis-only, short TTL. Never persisted to Mongo since
-    # results keep changing week to week.
-    try:
-        from src.core.cache.redis_cache import get_sync_cache, make_plot_key
+    # results keep changing week to week. The cache facade never raises.
+    from src.core.cache.redis_cache import get_sync_cache, make_plot_key
 
-        cache = get_sync_cache()
-        key = make_plot_key(
-            year=year, gp_id="season", session="Season", data_type=data_type,
-            params={"v": "v2"},
-        )
-        if cache.enabled:
-            hit = cache.get_json(key)
-            if hit is not None:
-                return hit
+    cache = get_sync_cache()
+    key = make_plot_key(
+        year=year, gp_id="season", session="Season", data_type=data_type,
+        params={"v": "v2"},
+    )
+    hit = cache.get_json(key)
+    if hit is not None:
+        return hit
 
-        result = generator()
-        if cache.enabled and result is not None:
-            try:
-                cache.set_json(key, result, ttl=_CURRENT_SEASON_TTL_S)
-            except Exception:
-                pass
-        return result
-    except Exception as exc:
-        logger.debug("season_cached_or_generate: Redis path failed, generating fresh: %s", exc)
-        return generator()
+    result = generator()
+    if result is not None:
+        cache.set_json(key, result, ttl=_CURRENT_SEASON_TTL_S)
+    return result
 
 
 def pair_teammates(results: List[Dict[str, Any]]) -> Dict[str, List[str]]:
