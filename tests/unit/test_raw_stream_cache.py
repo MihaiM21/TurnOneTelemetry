@@ -149,3 +149,53 @@ def test_rewrite_after_a_mismatch_replaces_the_stale_blob(fake_bucket):
     rsc.store_raw_stream(2026, 3, "Q", "timing_data", [{"who": "japan"}], source=JAPAN_Q)
     assert len(fake_bucket.files) == 1
     assert rsc.get_raw_stream(2026, 3, "Q", "timing_data", source=JAPAN_Q) == [{"who": "japan"}]
+
+
+# ----------------------------------------------------------------------
+# Decoding big streams
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize("text", [
+    "[]", " [ ] ", '[{"a": [1, 2]}, null, "x,]"]', '{"a": 1}', '[1 , 2\n,3]', '[{"\u00e3": "S\u00e3o"}]',
+])
+def test_decoding_by_entry_equals_json_loads(monkeypatch, text):
+    import json
+
+    monkeypatch.setattr(rsc, "_BIG_STREAM_BYTES", 0)
+    assert rsc._loads_by_entry(text) == json.loads(text)
+
+
+@pytest.mark.parametrize("text", ["[1 2]", "[1,", "[1,]"])
+def test_a_corrupt_array_is_still_an_error(monkeypatch, text):
+    monkeypatch.setattr(rsc, "_BIG_STREAM_BYTES", 0)
+    with pytest.raises((ValueError, IndexError)):
+        rsc._loads_by_entry(text)
+
+
+def test_simultaneous_requests_decode_a_stream_once():
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    release, calls = threading.Event(), []
+
+    def load():
+        calls.append(1)
+        release.wait(5)
+        return [1]
+
+    with ThreadPoolExecutor(4) as pool:
+        futures = [pool.submit(rsc._shared, "k", load) for _ in range(4)]
+        time.sleep(0.2)
+        release.set()
+        assert [f.result() for f in futures] == [[1]] * 4
+    assert len(calls) == 1
+    assert rsc._shared("k", lambda: [2]) == [2]      # nothing is kept once it is done
+
+
+def test_a_failed_decode_fails_every_waiter_and_is_not_remembered():
+    def boom():
+        raise ValueError("corrupt")
+
+    with pytest.raises(ValueError):
+        rsc._shared("bad", boom)
+    assert rsc._shared("bad", lambda: 1) == 1

@@ -498,7 +498,7 @@ class RunningBestPoint(BaseModel):
 
 class TrackTempPoint(BaseModel):
     minute: float
-    track_temp: float
+    track_temp: Optional[float] = Field(None, description="`null` while the sensor was silent")
 
 
 class TrackEvolutionResponse(BaseModel):
@@ -681,7 +681,8 @@ class CornerDuelSpeedPoint(BaseModel):
 class CornerDuelCorner(BaseModel):
     """One corner's comparative data — from ``corner_duel.py``."""
 
-    number: int = Field(description="Circuit corner number when matched, else sequential track order")
+    number: Optional[int] = Field(
+        None, description="Circuit corner number; `null` when the apex matches no numbered corner")
     apex_distance_m: float
     min_speed_kmh: Dict[str, Optional[float]] = Field(description="{driver_tla: min_speed_kmh}")
     braking_point_m: Dict[str, Optional[float]] = Field(

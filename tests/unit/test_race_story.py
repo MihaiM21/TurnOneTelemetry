@@ -12,7 +12,7 @@ import pytest
 
 from src.core.exceptions import DataNotAvailableError
 from src.services.analysis.v2 import race_story as rs
-from src.services.analysis.v2._race_helpers import cumtime_by_lap
+from src.services.analysis.v2._race_helpers import race_clock_by_lap
 
 
 # ----------------------------------------------------------------------
@@ -51,7 +51,7 @@ def test_build_gap_series_leader_at_zero():
         "2": [{"lap": 1, "time_s": 91.0, "timestamp_s": 0.0},
               {"lap": 2, "time_s": 91.0, "timestamp_s": 0.0}],
     }
-    cum = cumtime_by_lap(lap_times)
+    cum = race_clock_by_lap(lap_times)
     series = rs._build_gap_series(cum, periods=[])
     assert series["1"][0]["gap_s"] == 0.0
     assert series["1"][1]["gap_s"] == 0.0
@@ -68,7 +68,7 @@ def test_build_gap_series_red_flag_lap_is_none():
               {"lap": 2, "time_s": 92.0, "timestamp_s": 0.0},
               {"lap": 3, "time_s": 92.0, "timestamp_s": 0.0}],
     }
-    cum = cumtime_by_lap(lap_times)
+    cum = race_clock_by_lap(lap_times)
     periods = [{"status": "RED", "start_lap": 2, "end_lap": 2}]
     series = rs._build_gap_series(cum, periods)
     assert series["1"][1]["gap_s"] is None

@@ -34,6 +34,7 @@ from src.core.exceptions import (  # noqa: E402
     DataNotAvailableError,
     SessionNotFoundError,
     UpstreamUnavailableError,
+    public_detail,
 )
 from src.core.logging import get_logger, setup_logging  # noqa: E402
 from src.core.observability.monitoring import (  # noqa: E402
@@ -559,7 +560,8 @@ def create_app() -> FastAPI:
             headers={"Retry-After": "300"},
             content={
                 "error": "data_not_available",
-                "detail": exc.reason or "Data for the requested session is not yet available upstream.",
+                "detail": public_detail(
+                    exc.reason, "Data for the requested session is not yet available upstream."),
                 "year": exc.year,
                 "gp": exc.gp,
                 "session": exc.session,
@@ -582,7 +584,7 @@ def create_app() -> FastAPI:
             headers={"Retry-After": "60"},
             content={
                 "error": "upstream_unavailable",
-                "detail": exc.reason or f"Upstream {exc.source} is unavailable.",
+                "detail": public_detail(exc.reason),
                 "source": exc.source,
                 "retry_after_seconds": 60,
                 "request_id": request_id,

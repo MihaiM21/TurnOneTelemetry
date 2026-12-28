@@ -29,6 +29,7 @@ from src.api.schemas.batch import (
     BatchResponse,
 )
 from src.api.schemas.common import COMMON_ERROR_RESPONSES, ErrorEnvelope
+from src.core.exceptions import public_detail
 from src.core.logging import get_logger
 from src.core.security.api_keys import verify_api_key
 from src.core.security.rate_limiting import apply_tiered_limit
@@ -154,7 +155,8 @@ def _run_one_feature(
             "Batch feature %r failed for %s gp=%s session=%s: %s",
             item.key, year, gp, session_type, exc,
         )
-        return {"key": item.key, "status": "error", "error": str(exc)}
+        error = public_detail(exc, "This feature is not available right now.")
+        return {"key": item.key, "status": "error", "error": error}
 
     if not data:
         return {"key": item.key, "status": "error", "error": "No data available for this session."}

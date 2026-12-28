@@ -20,6 +20,7 @@ from src.core.exceptions import (
 )
 from src.core.logging import get_logger
 from src.repositories.plots import get_plot_data_from_mongo
+from src.repositories.result_validity import compute_revision
 
 logger = get_logger(__name__)
 
@@ -57,13 +58,16 @@ def cached_or_generate(
             except Exception:
                 pass
 
+    revision = compute_revision(data_type)
+
     # Tier 1: Redis. Sync facade — never raises.
     try:
         from src.core.cache.redis_cache import get_sync_cache, make_plot_key
         cache = get_sync_cache()
         redis_key = make_plot_key(
             year=year, gp_id=str(identifier), session=session, data_type=data_type,
-            params={"v": version},
+            # A corrected calculation gets a new key, so Redis cannot outlive the correction.
+            params={"v": version, **({"rev": revision} if revision > 1 else {})},
         )
         if cache.enabled:
             hit = cache.get_json(redis_key)

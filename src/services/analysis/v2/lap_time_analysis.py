@@ -18,9 +18,10 @@ from src.services.plotting.canvas import add_legacy_watermark
 from src.services.plotting import output as dirOrg
 from src.services.plotting import theme as setup_theme
 from src.repositories.plots import store_data_dict_to_mongo, get_plot_data_from_mongo
-from src.services.plotting.colors import get_driver_color
+from src.services.plotting.colors import session_pair_colors
 from src.ingestion.static_client import F1StaticClient
 from src.services.analysis.v2._helpers import (
+    get_driver_team_from_list,
     get_all_driver_codes, resolve_fastest_lap_window,
     extract_telemetry_for_lap, extract_position_for_lap,
     compute_distance, merge_distance_onto_telemetry, build_session_store,
@@ -88,8 +89,7 @@ def _compute_delta(ref_dist, ref_time, cmp_dist, cmp_time):
 
 def _process_data(base_url: str, client: F1StaticClient,
                   d1: str, d2: str, y: int, event_name: str, e: str, store=None) -> Dict:
-    color1 = get_driver_color(d1)
-    color2 = get_driver_color(d2)
+    color1, color2 = session_pair_colors(get_driver_team_from_list(base_url, client), d1, d2, y)
 
     tel1, lap1 = _get_driver_telemetry(base_url, client, d1, store=store)
     tel2, lap2 = _get_driver_telemetry(base_url, client, d2, store=store)

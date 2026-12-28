@@ -221,3 +221,42 @@ class TestOfficialNamesNeverWhite:
     def test_driver_color_falls_back_to_team(self):
         assert get_driver_color("ZZZ", 2026, team="Haas F1 Team") == "#B6BABD"
         assert get_driver_color("ZZZ", 2026) == "#FFFFFF"
+
+
+class TestOneColourPerTeam:
+    """Every payload answers with the same colour for the same car (Hub audit, Dec 2026)."""
+
+    def test_drivers_share_their_teams_colour_whatever_upstream_sent(self):
+        audi = colors.get_team_color("Audi", 2026)
+        assert colors.driver_api_color("HUL", "Audi", 2026, "#F50537") == audi
+        assert colors.driver_api_color("HUL", None, 2026, "#52E252") == audi
+        assert colors.driver_api_color("CAM", "Haas F1 Team", 2026, "#9C9FA2") == colors.get_team_color("Haas", 2026)
+        assert colors.driver_api_color("VER", "Red Bull Racing", 2026, "#4781D7") == "#3671C6"
+
+    def test_unknown_team_keeps_the_upstream_colour(self):
+        assert colors.driver_api_color("XXX", "Brawn GP", 2026, "B8FD6E") == "#B8FD6E"
+        assert colors.driver_api_color("XXX", None, 2026) == "#FFFFFF"
+
+    def test_stored_rows_are_brought_to_the_current_palette(self):
+        rows = [{"Driver": "HUL", "Average Throttle (%)": 60.0, "Color": "#52E252"}]
+        fresh = colors.refresh_payload_colors("throttle_comparison", rows, 2026)
+        assert fresh == [{"Driver": "HUL", "Average Throttle (%)": 60.0, "Color": colors.get_team_color("Audi", 2026)}]
+        assert rows[0]["Color"] == "#52E252"
+
+    def test_a_driver_who_changed_teams_keeps_the_colour_stored_then(self):
+        racing_bulls = colors.get_team_color("Racing Bulls", 2025)
+        rows = [{"Driver": "TSU", "Color": racing_bulls}]     # teams.json lists TSU at Red Bull
+        assert colors.refresh_payload_colors("throttle_comparison", rows, 2025) == rows
+
+    def test_nested_driver_list_and_pair_charts(self):
+        story = {"drivers": [{"driver": "HUL", "team": "Audi", "color": "#F50537"}], "key_moments": []}
+        assert colors.refresh_payload_colors("race_story", story, 2026)["drivers"][0]["color"] == \
+            colors.get_team_color("Audi", 2026)
+        duel = {"driver1_color": "#E80020", "driver2_color": "#FFD500"}
+        assert colors.refresh_payload_colors("corner_duel_HAM_LEC", duel, 2026) is duel
+
+    def test_stored_pairs_are_refreshed_and_stay_apart(self):
+        old = {"driver1": "HAM", "driver2": "LEC", "driver1_color": "#E80020", "driver2_color": "#DC143C"}
+        fresh = colors.refresh_payload_colors("track_comparison_HAM_LEC", old, 2026)
+        assert (fresh["driver1_color"], fresh["driver2_color"]) == ("#E80020", "#FFD500")
+        assert colors.refresh_payload_colors("track_comparison_HAM_LEC", fresh, 2026) == fresh

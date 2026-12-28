@@ -7,7 +7,21 @@ of swallowing errors or letting raw library exceptions bubble up.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Iterable, Optional
+
+_INTERNAL_DETAIL = re.compile(r"https?://|\bF1_PROXY\w*|\bNetwork failure\b|HTTPSConnectionPool", re.IGNORECASE)
+SOURCE_UNAVAILABLE_DETAIL = "A data source is temporarily unavailable. Try again in a few minutes."
+
+
+def public_detail(reason: Any, fallback: str = SOURCE_UNAVAILABLE_DETAIL) -> str:
+    """``reason`` if it may be shown to an API caller, else ``fallback``.
+
+    Reasons are written for the log and often quote the request that failed: the
+    upstream address, our proxy, a raw client error. None of that helps a caller.
+    """
+    text = str(reason or "").strip()
+    return fallback if not text or _INTERNAL_DETAIL.search(text) else text
 
 
 class T1APIError(Exception):

@@ -1,21 +1,18 @@
 """
 Race Gaps / Race Trace (V2, livetiming-backed).
 
-Two related race views, both built from per-driver cumulative lap times
-(``_race_helpers.extract_lap_times``) so they are robust across seasons and do
+Two related race views, both measured on the race clock
+(``_race_helpers.race_clock_by_lap``: the session time at which each driver
+completed each lap), so they include what was gained or lost on lap 1 and do
 not depend on parsing livetiming ``GapToLeader`` strings:
 
-* ``reference="leader"`` — classic **race gaps**: for each lap, a driver's gap
-  is their cumulative race time minus the per-lap leader's cumulative time
-  (the minimum cumulative time over all drivers at that lap). Gaps are always
-  ``>= 0``; the leader sits at ``0``.
+* ``reference="leader"`` — classic **race gaps**: a driver's gap at a lap is how
+  long after the first car they completed it. Always ``>= 0``; the leader is ``0``.
 
-* ``reference="average"`` — **race trace**: a driver's value is
-  ``mean_reference_time * lap - driver_cumtime(lap)``. The reference pace is the
-  **race winner's average lap time** (the driver with the smallest final
-  cumulative time, over the number of laps they completed); if that cannot be
-  determined it falls back to the field median of all completed lap times.
-  Positive means ahead of the constant-pace reference, negative means behind.
+* ``reference="average"`` — **race trace**: how far ahead of (positive) or behind
+  (negative) a car lapping at constant pace the driver is. The constant pace is
+  the **race winner's average lap** (the driver with the most laps, first across
+  the line), and that car starts level with the winner at their first timed lap.
   This flattens the leader's growing lead into a roughly horizontal line and
   makes relative pace swings legible.
 
@@ -23,13 +20,11 @@ Both entry points route through ``cached_or_generate`` so the payload built
 once is reused by the plot (Redis/Mongo serves both). Retirements simply end a
 driver's series (``extract_lap_times`` stops emitting laps). Red-flag laps get a
 ``null`` gap inserted so the plotted line breaks across the stoppage. Lapped
-cars need no special handling: cumulative-time math grows their gap beyond a lap
-time naturally.
+cars need no special handling: their gap simply grows beyond a lap time.
 """
 from __future__ import annotations
 
-import statistics
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 import matplotlib.pyplot as plt
 
@@ -40,6 +35,7 @@ from src.services.analysis.v2._helpers import RACE_SESSIONS, assert_session_type
 from src.services.analysis.v2._race_helpers import (
     extract_lap_times,
     get_track_status_periods,
+    race_clock_by_lap,
 )
 from src.services.analysis.v2.session_store import SessionDataStore
 from src.services.plotting.canvas import add_legacy_watermark
@@ -70,29 +66,6 @@ def _normalize_drivers(drivers: Union[str, Sequence[str], None]) -> Optional[Lis
         parts = [str(p).strip() for p in drivers]
     parts = [p.upper() for p in parts if p]
     return parts or None
-
-
-def _cumulative_times(lap_times: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Dict[int, float]]:
-    """Per-driver ``{lap: cumulative_race_time_s}`` from completed-lap records.
-
-    A driver's cumulative time at lap ``n`` is the sum of their lap times for
-    laps ``1..n``. Only laps with a positive parsed time contribute; laps are
-    processed in order so a missing intermediate lap (rare) does not silently
-    shift later cumulative sums onto the wrong lap number.
-    """
-    cum: Dict[str, Dict[int, float]] = {}
-    for num, records in lap_times.items():
-        running = 0.0
-        per_lap: Dict[int, float] = {}
-        for rec in records:
-            time_s = rec.get("time_s")
-            if not time_s or time_s <= 0:
-                continue
-            running += float(time_s)
-            per_lap[int(rec["lap"])] = running
-        if per_lap:
-            cum[num] = per_lap
-    return cum
 
 
 def _red_flag_laps(periods: List[Dict[str, Any]]) -> set:
@@ -128,12 +101,12 @@ def _build_payload(
     """Build the race-gaps payload from a resolved store.
 
     Returns a list of ``{driver, team, color, laps: [{lap, gap_s}, ...]}``,
-    ordered by finishing order (smallest final cumulative time first). ``gap_s``
-    is ``None`` on red-flag laps so the plotted line breaks there.
+    ordered by finishing order (most laps first, then earliest across the line).
+    ``gap_s`` is ``None`` on red-flag laps so the plotted line breaks there.
     """
     lap_times = extract_lap_times(store)
-    cum = _cumulative_times(lap_times)
-    if not cum:
+    clock = {num: laps for num, laps in race_clock_by_lap(lap_times).items() if laps}
+    if not clock:
         return []
 
     driver_list = store.driver_list()
@@ -153,24 +126,19 @@ def _build_payload(
                 ),
             )
 
-    max_lap = max(lap for per_lap in cum.values() for lap in per_lap)
+    # When the first car completed each lap.
+    leader_clock: Dict[int, float] = {}
+    for per_lap in clock.values():
+        for lap, t in per_lap.items():
+            leader_clock[lap] = min(t, leader_clock.get(lap, t))
 
-    # Per-lap leader cumulative time (minimum across drivers present at the lap).
-    leader_cum: Dict[int, float] = {}
-    for lap in range(1, max_lap + 1):
-        vals = [per_lap[lap] for per_lap in cum.values() if lap in per_lap]
-        if vals:
-            leader_cum[lap] = min(vals)
-
-    reference_pace: Optional[float] = None
-    if reference == "average":
-        reference_pace = _reference_pace(lap_times, cum)
+    reference_clock = _constant_pace_clock(clock) if reference == "average" else None
 
     periods = get_track_status_periods(store)
     red_laps = _red_flag_laps(periods)
 
     payload: List[Dict[str, Any]] = []
-    for num, per_lap in cum.items():
+    for num, per_lap in clock.items():
         info = driver_list.get(num, {})
         meta = _driver_meta(info, num)
         if drivers_filter is not None and meta["driver"] not in drivers_filter:
@@ -181,57 +149,37 @@ def _build_payload(
             if lap in red_laps:
                 gap: Optional[float] = None
             elif reference == "leader":
-                gap = round(per_lap[lap] - leader_cum[lap], 3)
+                gap = round(per_lap[lap] - leader_clock[lap], 3)
             else:  # average / race trace
-                gap = round(reference_pace * lap - per_lap[lap], 3)
+                gap = round(reference_clock(lap) - per_lap[lap], 3)
             laps.append({"lap": lap, "gap_s": gap})
 
-        final_cum = per_lap[max(per_lap)]
         payload.append({
             "driver": meta["driver"],
             "team": meta["team"],
             "color": meta["color"],
             "laps": laps,
-            "_final_cum": final_cum,
+            "_finish": _finish_key(per_lap),
         })
 
-    payload.sort(key=lambda d: d["_final_cum"])
+    payload.sort(key=lambda d: d["_finish"])
     for d in payload:
-        d.pop("_final_cum", None)
+        d.pop("_finish", None)
     return payload
 
 
-def _reference_pace(
-    lap_times: Dict[str, List[Dict[str, Any]]],
-    cum: Dict[str, Dict[int, float]],
-) -> float:
-    """Reference pace (avg lap time, seconds) for the race-trace baseline.
+def _finish_key(per_lap: Dict[int, float]) -> tuple:
+    """Finishing order: most laps completed first, then who crossed the line first."""
+    last = max(per_lap)
+    return -last, per_lap[last]
 
-    Uses the race winner's average lap time: the driver with the smallest final
-    cumulative time, averaged over the number of laps they completed. Falls back
-    to the field median of all completed lap times if no winner is resolvable.
-    """
-    winner_num = None
-    winner_final = None
-    for num, per_lap in cum.items():
-        final = per_lap[max(per_lap)]
-        if winner_final is None or final < winner_final:
-            winner_final = final
-            winner_num = num
 
-    if winner_num is not None:
-        per_lap = cum[winner_num]
-        laps_done = len(per_lap)
-        if laps_done > 0:
-            return per_lap[max(per_lap)] / laps_done
-
-    all_times = [
-        float(rec["time_s"])
-        for records in lap_times.values()
-        for rec in records
-        if rec.get("time_s") and rec["time_s"] > 0
-    ]
-    return statistics.median(all_times) if all_times else 0.0
+def _constant_pace_clock(clock: Dict[str, Dict[int, float]]) -> Callable[[int], float]:
+    """``lap -> time`` of a car lapping at the winner's average pace all race."""
+    winner = min(clock.values(), key=_finish_key)
+    first, last = min(winner), max(winner)
+    pace = (winner[last] - winner[first]) / (last - first) if last > first else 0.0
+    return lambda lap: winner[first] + pace * (lap - first)
 
 
 class RaceGapsData:

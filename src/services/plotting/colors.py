@@ -501,6 +501,94 @@ def get_driver_team(driver, year):
     return None
 
 
+def driver_api_color(driver, team, year, given=None):
+    """The one colour an API payload uses for a driver: their team's, from teams.json.
+
+    Livetiming's ``TeamColour``, the per-driver shades of ``get_driver_color`` and the
+    team colours used to answer differently for the same car depending on the endpoint.
+    ``team`` is any spelling; without one the driver's team that year is looked up.
+    ``given`` (what upstream sent) is only used for a team nobody knows, e.g. an entrant
+    of an older season.
+    """
+    for name in (team, get_driver_team(driver, year) if isinstance(driver, str) else None):
+        if isinstance(name, str) and name.strip() and name != "Unknown":
+            color = get_team_color(name, year)
+            if not _is_blank_color(color):
+                return color
+    if not _is_blank_color(given):
+        return given if given.startswith("#") else f"#{given}"
+    return "#FFFFFF"
+
+
+def session_pair_colors(driver_teams, driver_a, driver_b, year):
+    """Colours for two drivers of a session, B moved apart when they are too alike.
+
+    ``driver_teams`` is ``{car number: {"tla", "team"}}`` (``get_driver_team_from_list``).
+    """
+    team = {str(i.get("tla", "")).upper(): i.get("team") for i in driver_teams.values()}
+    a, b = str(driver_a).upper(), str(driver_b).upper()
+    return pair_colors(
+        driver_api_color(a, team.get(a), year), driver_api_color(b, team.get(b), year), team.get(b)
+    )
+
+
+# Stored payloads whose rows carry one colour per driver or team. Field dominance and the
+# duels are absent on purpose: they move colours apart to keep the lines readable.
+_ONE_COLOR_PER_ROW = (
+    "qualifying_results", "throttle_comparison", "driver_pace", "teams_pace", "top_speed",
+    "position_changes", "race_gaps", "race_story", "theoretical_best", "speed_distribution",
+)
+
+
+# Stored two-driver payloads: ``driver1``/``driver2`` with one colour each.
+_COLOR_PER_PAIR = ("track_comparison", "throttle_brake_comparison", "lap_time_analysis")
+
+
+def refresh_payload_colors(data_type, data, year):
+    """``data`` with its row colours brought to the current palette.
+
+    Applied when a stored payload is read, so a palette change (or a row written by
+    older code) never needs the numbers to be computed again. Returns new rows; the
+    input is not modified. Payloads outside the two lists above pass through.
+    """
+    # A driver without a team next to it who already has one of the season's team colours
+    # keeps it: they may have changed teams since, and teams.json only knows the last one.
+    palette = {get_team_color(t.get("name"), year).upper() for t in _load_teams_data().get(str(year), [])}
+
+    def current(driver, team, given):
+        if not team and str(given).upper() in palette:
+            return given
+        return driver_api_color(driver, team, year, given)
+
+    if str(data_type or "").startswith(_COLOR_PER_PAIR) and isinstance(data, dict) and "driver1_color" in data:
+        first, second = (current(data.get(f"driver{n}"), None, data.get(f"driver{n}_color")) for n in (1, 2))
+        first, second = pair_colors(first, second, get_driver_team(data.get("driver2"), year))
+        return {**data, "driver1_color": first, "driver2_color": second}
+    if not str(data_type or "").startswith(_ONE_COLOR_PER_ROW):
+        return data
+    if isinstance(data, dict):
+        if not isinstance(data.get("drivers"), list):
+            return data
+        return {**data, "drivers": refresh_payload_colors(data_type, data["drivers"], year)}
+    if not isinstance(data, list):
+        return data
+
+    known = {}
+
+    def recolored(row):
+        key = next((k for k in ("Color", "color") if k in row), None) if isinstance(row, dict) else None
+        if key is None:
+            return row
+        ident = (row.get("Driver") or row.get("driver"), row.get("Team") or row.get("team"), row[key])
+        if not (ident[0] or ident[1]):
+            return row
+        if ident not in known:
+            known[ident] = current(*ident)
+        return {**row, key: known[ident]}
+
+    return [recolored(row) for row in data]
+
+
 def pair_colors(color_a, color_b, team_b=None):
     """Colours for a two-driver chart: A keeps its colour, B is made distinct."""
     a = legible_on_dark(color_a)

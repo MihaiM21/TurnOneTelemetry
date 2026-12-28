@@ -35,10 +35,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any, Iterable, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from src.core.logging import get_logger
 
@@ -139,7 +141,34 @@ def _parse_offset(raw: Any) -> timedelta:
     return sign * timedelta(hours=hours, minutes=minutes)
 
 
-def _to_utc(local: Any, offset: Any) -> Optional[datetime]:
+def _venue_timezone(circuit_key: Any) -> Optional[ZoneInfo]:
+    name = (load_overrides().get("timezones") or {}).get(str(circuit_key))
+    try:
+        return ZoneInfo(name) if name else None
+    except (ZoneInfoNotFoundError, ValueError):
+        logger.warning("Calendar: unknown time zone %r for circuit %s", name, circuit_key)
+        return None
+
+
+def _offset_at(naive: datetime, offset: timedelta, zone: Optional[ZoneInfo]) -> timedelta:
+    """The UTC offset to read a venue's wall clock with.
+
+    The feeds give a whole weekend the offset of its race day, which is an hour off
+    for the sessions before a clock change (Melbourne 2027: the clocks go back on race
+    morning). The declared offset is replaced only in that case -- the venue does use
+    it within days of the session, just not yet, or no longer, at that moment. Any
+    other disagreement is left alone; the time zone table could be the wrong one.
+    """
+    if zone is None:
+        return offset
+    actual = naive.replace(tzinfo=zone).utcoffset()
+    if actual == offset:
+        return offset
+    nearby = {(naive + timedelta(days=d)).replace(tzinfo=zone).utcoffset() for d in (-3, 3)}
+    return actual if offset in nearby else offset
+
+
+def _to_utc(local: Any, offset: Any, zone: Optional[ZoneInfo] = None) -> Optional[datetime]:
     """livetiming gives wall-clock ``StartDate`` plus ``GmtOffset``; return aware UTC."""
     if not local or not isinstance(local, str):
         return None
@@ -149,7 +178,7 @@ def _to_utc(local: Any, offset: Any) -> Optional[datetime]:
         return None
     if naive.tzinfo is not None:
         return naive.astimezone(timezone.utc)
-    return (naive - _parse_offset(offset)).replace(tzinfo=timezone.utc)
+    return (naive - _offset_at(naive, _parse_offset(offset), zone)).replace(tzinfo=timezone.utc)
 
 
 def _aware(value: Any) -> Optional[datetime]:
@@ -176,10 +205,11 @@ def adapt_livetiming_index(index: dict) -> list[dict]:
         country = meeting.get("Country") if isinstance(meeting.get("Country"), dict) else {}
         name = meeting.get("Name", "")
         official = meeting.get("OfficialName", "")
+        zone = _venue_timezone(circuit.get("Key"))
         sessions = []
         for s in meeting.get("Sessions", []):
-            start = _to_utc(s.get("StartDate"), s.get("GmtOffset"))
-            end = _to_utc(s.get("EndDate"), s.get("GmtOffset"))
+            start = _to_utc(s.get("StartDate"), s.get("GmtOffset"), zone)
+            end = _to_utc(s.get("EndDate"), s.get("GmtOffset"), zone)
             sessions.append({
                 "name": s.get("Name", ""),
                 "type": s.get("Type", ""),
@@ -631,6 +661,17 @@ def from_payload(payload: dict) -> list[dict]:
 
 
 # --------------------------------------------------------------------------- public shape
+
+def session_number(name: Any, number: Any = None) -> Optional[int]:
+    """The number of a practice session: upstream's, else read from ``"Practice 2"``.
+
+    OpenF1 numbers nothing and livetiming uses ``-1`` for sessions that have no number.
+    """
+    if isinstance(number, int) and not isinstance(number, bool) and number > 0:
+        return number
+    match = re.fullmatch(r"\s*(?:free\s+)?practice\s+(\d+)\s*", str(name or ""), flags=re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
 
 def _iso(value: Any) -> Optional[str]:
     if isinstance(value, datetime):
