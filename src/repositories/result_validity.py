@@ -1,12 +1,16 @@
 """When a stored V2 result must not be served any more.
 
-Two independent reasons, both decided at *read* time so nothing has to be deleted
+Three independent reasons, all decided at *read* time so nothing has to be deleted
 and the raw layers (GridFS streams, session bundles) are never involved:
 
 **The calculation changed.** A feature whose maths was corrected gets a higher
 number in :data:`COMPUTE_REVISIONS`. Every write records the current revision
 (``data_entry["rev"]``); a stored entry with a lower one (or none, i.e. 1) is a
 miss, so the feature is recomputed from the raw session and overwritten.
+
+**The data may be private.** A result computed from F1 TV data, or of unknown origin for a
+session held after livetiming closed its archive, is not for the public API
+(:func:`src.ingestion.source_policy.result_is_allowed`).
 
 **The row belongs to another event.** Before the calendar rework an event's round
 was used as an index into livetiming's ``Meetings`` array, which starts with
@@ -27,6 +31,7 @@ import time
 from typing import Any, Dict, Iterable, List, NamedTuple, Set, Tuple
 
 from src.core.logging import get_logger
+from src.ingestion.source_policy import result_is_allowed
 
 logger = get_logger(__name__)
 
@@ -64,7 +69,7 @@ def entry_is_current(entry: Dict[str, Any]) -> bool:
 
 def entry_is_usable(session: Dict[str, Any], entry: Dict[str, Any]) -> bool:
     """Whether a stored entry may be served / counted as present."""
-    if not entry_is_current(entry):
+    if not entry_is_current(entry) or not result_is_allowed(entry):
         return False
     return bool(entry.get("source")) or not session.get("copied_from")
 

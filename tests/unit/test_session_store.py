@@ -16,6 +16,9 @@ from src.ingestion.static_client import F1StaticClient
 from src.services.analysis.v2 import session_store as store_module
 from src.services.analysis.v2.session_store import SessionDataStore
 
+#: These tests exercise the archive client itself, which only private mode may use.
+pytestmark = pytest.mark.usefixtures("archive_open")
+
 FIXTURES = Path(__file__).parent / "fixtures"
 
 

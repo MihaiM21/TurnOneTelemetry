@@ -255,7 +255,7 @@ class MongoDBManager:
 
     def add_session_data(self, gp_id: str, session_type: str, data_type: str,
                         data: List[Dict], date: str = None, time: str = None, year: Optional[int] = None,
-                        source: Optional[str] = None) -> bool:
+                        source: Optional[str] = None, origins: Optional[List[str]] = None) -> bool:
         """
         Add or update data for a specific session and data type
 
@@ -268,6 +268,7 @@ class MongoDBManager:
             time: Session time (HH:MM:SSZ)
             year: Optional year to specify collection. If None, extracts from gp_id
             source: Livetiming session path the data was computed from (provenance)
+            origins: Where that session's data came from (``source_policy``), e.g. ``["openf1"]``
 
         Returns:
             True if successful, False otherwise
@@ -306,6 +307,8 @@ class MongoDBManager:
             }
             if source:
                 data_entry["source"] = source
+            if origins:
+                data_entry["origins"] = list(origins)
             revision = compute_revision(data_type)
             if revision > 1:
                 data_entry["rev"] = revision
@@ -662,6 +665,7 @@ def ensure_indexes(years: Optional[List[int]] = None) -> Dict[str, List[str]]:
     _safe_create("v2_session_cache", [("year", 1), ("session", 1)])
     _safe_create("v2_session_cache", [("created_at", -1)])
     _safe_create("v2_raw_cache.files", [("metadata.year", 1), ("metadata.session", 1)])
+    _safe_create("v2_raw_cache.files", [("metadata.source", 1), ("metadata.stream", 1)])
     _safe_create("circuit_layouts", [("year", 1), ("circuit_id", 1)])
 
     return created

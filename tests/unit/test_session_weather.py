@@ -21,6 +21,9 @@ from src.services.analysis.v2.session_weather import (
     _build_weather_series,
 )
 
+#: The store reads mocked livetiming files here, which only private mode may request.
+pytestmark = pytest.mark.usefixtures("archive_open")
+
 FIXTURES = Path(__file__).parent / "fixtures"
 
 

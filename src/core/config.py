@@ -3,6 +3,9 @@ Configuration management for F1 Telemetry API
 Centralizes all environment variables and settings
 """
 
+import os
+
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
 from typing import List, Optional
 from functools import lru_cache
@@ -11,6 +14,17 @@ try:
     from src.__version__ import __version__
 except ImportError:
     __version__ = "1.0.0"
+
+
+_PUBLIC_DATA_SOURCES = ("archive", "feed", "openf1")
+
+
+def _parse_data_sources(value: str) -> List[str]:
+    sources = [s.strip().lower() for s in value.split(",") if s.strip()]
+    unknown = [s for s in sources if s not in _PUBLIC_DATA_SOURCES]
+    if unknown:
+        raise ValueError(f"DATA_SOURCES may only list {', '.join(_PUBLIC_DATA_SOURCES)}; got {', '.join(unknown)}")
+    return list(dict.fromkeys(sources))
 
 
 class Settings(BaseSettings):
@@ -100,6 +114,17 @@ class Settings(BaseSettings):
     stripe_secret_key: str = ""
     stripe_webhook_secret: str = ""
     stripe_price_pro: str = ""
+
+    @field_validator("data_sources")
+    @classmethod
+    def _known_data_sources(cls, value: str) -> str:
+        _parse_data_sources(value)
+        return value
+
+    @property
+    def data_sources_list(self) -> List[str]:
+        """Origins public requests may read, best first."""
+        return _parse_data_sources(self.data_sources)
 
     @property
     def allowed_api_keys_list(self) -> List[str]:
@@ -247,7 +272,15 @@ class Settings(BaseSettings):
     redis_db: int = 0
     redis_password: str = ""
 
-    # F1 Live Timing Proxy (optional — use a Cloudflare Worker URL to bypass VPS IP blocks).
+    # Where public requests may read F1 data, best first (src/ingestion/source_policy.py):
+    # archive = livetiming files cached before the archive closed (Oct 2026), feed = our own
+    # recordings of the public live feed, openf1 = api.openf1.org.
+    data_sources: str = "archive,feed,openf1"
+    # Private tests with an F1 TV token, on the owner's own machine. The F1 TV terms allow
+    # private viewing only, so a production server refuses to start with this on.
+    f1tv_private_mode: bool = False
+
+    # F1 Live Timing Proxy. Only used in f1tv_private_mode: public requests never contact the archive.
     # Since Oct 2026 livetiming's /static archive needs an F1 TV token; the Worker
     # (infra/cloudflare/f1-proxy) holds it and only serves callers that send this key.
     f1_proxy_base_url: Optional[str] = None
@@ -365,6 +398,16 @@ def check_production_safety(s: "Settings" = None) -> List[str]:
             fatal.append(
                 "ALLOW_INSECURE_DEV_AUTH must not be enabled in production; "
                 "it disables API key verification."
+            )
+        if s.f1tv_private_mode:
+            fatal.append(
+                "F1TV_PRIVATE_MODE must not be enabled in production; F1 TV data "
+                "may not reach the public API."
+            )
+        if os.environ.get("F1_USERNAME") or os.environ.get("F1_PASSWORD"):
+            fatal.append(
+                "F1_USERNAME / F1_PASSWORD must not be set in production; FastF1 "
+                "would sign in to F1 TV with them."
             )
         if not s.allowed_api_keys_list and not s.premium_api_keys_list:
             warnings.append(

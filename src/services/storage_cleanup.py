@@ -297,6 +297,8 @@ def _enumerate_raw(scope: CleanupScope) -> List[CleanupItem]:
             continue
         if not scope.matches_session(session):
             continue
+        if row.get("irreplaceable") and row["irreplaceable"] >= int(row.get("stream_count") or 0):
+            continue  # from livetiming's closed archive: delete_raw_streams would keep them all
         items.append(CleanupItem(
             layer=LAYER_RAW,
             key=key,

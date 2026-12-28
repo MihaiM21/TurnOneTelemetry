@@ -8,21 +8,23 @@ lap times, positions, pit stops and track status, which is four full downloads
 of the multi-megabyte TimingData stream.
 
 ``SessionDataStore`` resolves an event once and exposes lazily-cached, parsed
-accessors for every stream. Each accessor caches in four tiers:
+accessors for every stream. Where a stream may come from, and in which order, is decided by
+:func:`src.ingestion.source_policy.read_order`: files cached while livetiming's archive was
+open, our own recordings, then OpenF1. For each origin in turn a stream is looked up in
 
-1. In-process dict (per store instance) — free repeats within one request.
+1. the in-process dict (per store instance) — free repeats within one request;
 2. Redis via :func:`get_sync_cache` (24h TTL) — shared across requests/workers.
-   Skipped for the big compressed streams (``car_data`` / ``position_data``).
-3. Durable GridFS via :mod:`src.repositories.raw_stream_cache` — parse-once,
-   survives Redis expiry; written only once the session is complete.
-4. Fetch + parse from livetiming — the slow path.
+   Skipped for the big compressed streams (``car_data`` / ``position_data``);
+3. durable GridFS via :mod:`src.repositories.raw_stream_cache` — parse-once,
+   survives Redis expiry; written only once the session is complete;
+4. the origin itself, when it can be asked: OpenF1
+   (:mod:`src.ingestion.openf1_streams`) or, in private mode only, livetiming.
 
-When livetiming refuses the archive (401 since Oct 2026, see
-``static_client.raise_for_livetiming_access``) the same loaders run against
-OpenF1 (:mod:`src.ingestion.openf1_streams`). That data is cached under its own
-provenance, ``openf1:{source}``, so it never masquerades as livetiming's: real
-entries (everything cached before the cut-off) are always looked up first, and a
-restored token replaces OpenF1 data the next time a stream is fetched.
+Copies are stored under a tag naming their origin, so one never passes for another.
+
+**One clock.** Origins count session time from different moments
+(:mod:`src.ingestion.stream_clock`). The store keeps the clock of the origin its timing data
+comes from and moves every other stream onto it when serving it; stored copies keep their own.
 
 Network failures surface as :class:`UpstreamUnavailableError`; a missing
 stream (HTTP 404) surfaces as :class:`DataNotAvailableError`, mirroring the
@@ -44,14 +46,26 @@ from src.core.exceptions import (
     UpstreamUnavailableError,
 )
 from src.core.logging import get_logger
+from src.ingestion import stream_clock
+from src.ingestion.openf1_client import MIN_YEAR as OPENF1_MIN_YEAR
+from src.ingestion.openf1_streams import ORIGIN_BEFORE_START
+from src.ingestion.source_policy import (
+    ARCHIVE,
+    F1TV,
+    OPENF1,
+    combined_origin,
+    note_origin,
+    read_order,
+    tag,
+)
 from src.ingestion.static_client import (
+    ARCHIVE_CLOSED_REASON,
     F1StaticClient,
     load_from_openf1,
-    openf1_fallback_enabled,
     raise_for_livetiming_access,
     source_token,
 )
-from src.repositories.raw_stream_cache import get_raw_stream, store_raw_stream
+from src.repositories.raw_stream_cache import get_raw_stream, has_raw_stream, store_raw_stream
 from src.repositories.session_cache import get_session_bundle, store_session_bundle
 from src.services.analysis.v2._helpers import extract_stints_from_data, parse_f1_time
 from src.services.analysis.v2._race_helpers import (
@@ -146,13 +160,12 @@ class SessionDataStore:
         # Identity of the exact livetiming session; every durable cache entry is
         # tagged with it and only served back to the same session.
         self.source: Optional[str] = source_token(base_url)
-        # OpenF1-derived data is cached under its own provenance (see module doc).
-        self.openf1_source: Optional[str] = f"openf1:{self.source}" if self.source else None
-        # The season index came from OpenF1: livetiming refuses this archive, so
-        # skip straight to OpenF1 instead of collecting a 401 per stream.
-        self._livetiming_locked: bool = self.client.livetiming_locked(self.year)
         self._openf1_mode = False
-        self._openf1_used = False
+        # Where each served stream came from, and where the derived bundle did.
+        self._stream_origin: Dict[str, str] = {}
+        self._bundle_origins: set = set()
+        self._clock: Optional[str] = None
+        self._openf1_shift: Optional[float] = None
 
         # Per-instance parsed-stream cache.
         self._cache: Dict[str, Any] = {}
@@ -168,7 +181,7 @@ class SessionDataStore:
     # ------------------------------------------------------------------
     def _from_openf1(self, filename: str) -> Any:
         url = self.base_url + filename
-        return load_from_openf1(url, LivetimingAccessError(reason=f"{url}: livetiming archive locked"))
+        return load_from_openf1(url, LivetimingAccessError(reason=ARCHIVE_CLOSED_REASON))
 
     def _fetch_json(self, filename: str) -> Any:
         """GET a plain ``.json`` file, BOM-decoded."""
@@ -176,7 +189,7 @@ class SessionDataStore:
             return self._from_openf1(filename)
         url = self.base_url + filename
         try:
-            resp = self.client.session.get(url, timeout=self.client.DEFAULT_TIMEOUT)
+            resp = self.client.get(url)
         except requests.RequestException as exc:
             raise UpstreamUnavailableError(
                 source="livetiming", reason=f"Failed to fetch {url}: {exc}"
@@ -210,7 +223,7 @@ class SessionDataStore:
         # Probe status first so 404 maps cleanly (parse_jsonstream_simple would
         # raise a generic HTTPError otherwise).
         try:
-            resp = self.client.session.get(url, timeout=self.client.DEFAULT_TIMEOUT)
+            resp = self.client.get(url)
         except requests.RequestException as exc:
             raise UpstreamUnavailableError(
                 source="livetiming", reason=f"Failed to fetch {url}: {exc}"
@@ -274,7 +287,7 @@ class SessionDataStore:
     def _cached(
         self, stream_name: str, loader: Callable[[], Any], big: bool = False
     ) -> Any:
-        """In-process → Redis → durable GridFS → loader, backfilling faster tiers.
+        """The stream from the best origin that has it, on this store's clock.
 
         ``big`` skips the Redis tier for the multi-MB compressed telemetry
         streams (``car_data`` / ``position_data``); they still use the durable
@@ -282,107 +295,149 @@ class SessionDataStore:
         session is never persisted.
         """
         if stream_name in self._cache:
+            note_origin(self.source, self._stream_origin.get(stream_name, ""))
             return self._cache[stream_name]
 
-        # Tier 2: Redis (small streams only).
-        redis_key = None
-        cache = None
-        if not big:
-            redis_key = make_stream_key(
-                self.year, self.round_nr, self.session_name, stream_name, source=self.source
-            )
-            try:
-                cache = get_sync_cache()
-                if cache.enabled:
-                    hit = cache.get_json(redis_key)
-                    if hit is not None:
-                        self._cache[stream_name] = hit
-                        return hit
-            except Exception as exc:  # Redis must fail open.
-                logger.debug("Redis stream lookup skipped for %s: %s", stream_name, exc)
-                cache = None
+        refusal: Optional[LivetimingAccessError] = None
+        for origin in read_order():
+            if not self._usable(origin, stream_name):
+                continue
+            data = self._stored(origin, stream_name, big)
+            if data is None:
+                try:
+                    data = self._ask(origin, stream_name, loader, big)
+                except LivetimingAccessError as exc:
+                    refusal = refusal or exc
+                    continue
+            if data is None:
+                continue
+            data = self._on_clock(origin, stream_name, data)
+            self._cache[stream_name] = data
+            self._stream_origin[stream_name] = origin
+            note_origin(self.source, origin)
+            return data
+        raise refusal or LivetimingAccessError(reason=ARCHIVE_CLOSED_REASON)
 
-        # Tier 3: durable GridFS.
-        durable = get_raw_stream(
-            self.year, self.round_nr, self.session_name, stream_name, source=self.source
+    def _stored(self, origin: str, stream_name: str, big: bool) -> Any:
+        """``origin``'s copy from Redis or GridFS, or ``None``."""
+        cache, key = self._redis(origin, stream_name, big)
+        if cache is not None:
+            hit = cache.get_json(key)
+            if hit is not None:
+                return hit
+        data = get_raw_stream(
+            self.year, self.round_nr, self.session_name, stream_name, source=tag(origin, self.source or "")
         )
-        if durable is not None:
-            self._cache[stream_name] = durable
-            self._backfill_redis(cache, redis_key, durable)
-            return durable
-
-        # Tier 4: fetch + parse (slow path).
-        if self._livetiming_locked and openf1_fallback_enabled() and self.openf1_source:
-            return self._cached_openf1(stream_name, loader, big, tried_livetiming=False)
-        try:
-            data = loader()
-        except LivetimingAccessError:
-            if not openf1_fallback_enabled() or not self.openf1_source:
-                raise
-            return self._cached_openf1(stream_name, loader, big, tried_livetiming=True)
-        self._cache[stream_name] = data
-        self._backfill_redis(cache, redis_key, data)
-        # Persist durably once the session is safely finished. The in-process
-        # cache is already populated above, so the is_session_complete() ->
-        # session_info() lookup resolves without re-entering this loader.
-        if self.is_session_complete():
-            store_raw_stream(
-                self.year, self.round_nr, self.session_name, stream_name, data, source=self.source
-            )
+        if data is not None:
+            self._backfill_redis(cache, key, data)
         return data
 
-    def _cached_openf1(self, stream_name: str, loader: Callable[[], Any], big: bool,
-                       tried_livetiming: bool) -> Any:
-        """Redis -> GridFS -> rebuild, all under the ``openf1:`` provenance.
+    def _ask(self, origin: str, stream_name: str, loader: Callable[[], Any], big: bool) -> Any:
+        """Get the stream from ``origin`` itself and store it; ``None`` if it only has stored copies.
 
-        A stream OpenF1 cannot rebuild re-raises the livetiming error -- after
-        trying livetiming once if the locked-season shortcut skipped it.
+        Raises :class:`LivetimingAccessError` when the origin cannot provide it.
         """
-        cache = None
-        redis_key = None
-        if not big:
-            redis_key = make_stream_key(
-                self.year, self.round_nr, self.session_name, stream_name, source=self.openf1_source
-            )
+        if origin == OPENF1:
+            self._openf1_mode = True
             try:
-                cache = get_sync_cache()
-                if cache.enabled:
-                    hit = cache.get_json(redis_key)
-                    if hit is not None:
-                        self._cache[stream_name] = hit
-                        self._openf1_used = True
-                        return hit
-            except Exception as exc:  # Redis must fail open.
-                logger.debug("Redis stream lookup skipped for %s: %s", stream_name, exc)
-                cache = None
-
-        durable = get_raw_stream(
-            self.year, self.round_nr, self.session_name, stream_name, source=self.openf1_source
-        )
-        if durable is not None:
-            self._cache[stream_name] = durable
-            self._openf1_used = True
-            self._backfill_redis(cache, redis_key, durable)
-            return durable
-
-        self._openf1_mode = True
-        try:
+                data = loader()
+            finally:
+                self._openf1_mode = False
+        elif origin == F1TV and not self.client.livetiming_locked(self.year):
             data = loader()
-        except LivetimingAccessError:
-            if tried_livetiming:
-                raise
-            self._openf1_mode = False
-            return loader()  # unsupported by OpenF1: livetiming's own answer (data or the 401)
-        finally:
-            self._openf1_mode = False
-        self._cache[stream_name] = data
-        self._openf1_used = True
-        self._backfill_redis(cache, redis_key, data)
-        if self.is_session_complete():
+        else:
+            return None
+        cache, key = self._redis(origin, stream_name, big)
+        self._backfill_redis(cache, key, data)
+        # is_session_complete() reads session_info, so that stream must not wait for itself.
+        complete = self._is_complete(data) if stream_name == "session_info" else self.is_session_complete()
+        if complete:
             store_raw_stream(
-                self.year, self.round_nr, self.session_name, stream_name, data, source=self.openf1_source
+                self.year, self.round_nr, self.session_name, stream_name, data,
+                source=tag(origin, self.source or ""),
             )
         return data
+
+    def _redis(self, origin: str, stream_name: str, big: bool) -> tuple:
+        """``(cache, key)`` for an origin's copy, ``(None, None)`` when Redis does not apply."""
+        if big:
+            return None, None
+        try:
+            cache = get_sync_cache()
+        except Exception as exc:  # Redis must fail open.
+            logger.debug("Redis stream lookup skipped for %s: %s", stream_name, exc)
+            return None, None
+        if not cache.enabled:
+            return None, None
+        return cache, make_stream_key(
+            self.year, self.round_nr, self.session_name, stream_name, source=tag(origin, self.source or "")
+        )
+
+    # ------------------------------------------------------------------
+    # One clock (see the module docstring)
+    # ------------------------------------------------------------------
+    def _clock_origin(self) -> str:
+        """The origin whose clock this store keeps: the first one that has timing data."""
+        if self._clock is None:
+            order = read_order()
+            if F1TV in order and not self.client.livetiming_locked(self.year):
+                self._clock = F1TV
+            else:
+                stored = (o for o in order
+                          if o != OPENF1 and has_raw_stream(tag(o, self.source or ""), "timing_data"))
+                openf1 = OPENF1 in order and self.year >= OPENF1_MIN_YEAR
+                self._clock = next(stored, OPENF1 if openf1 else ARCHIVE)
+        return self._clock
+
+    def _usable(self, origin: str, stream_name: str) -> bool:
+        """False for a copy that cannot be placed on the store's clock.
+
+        Between a stored origin and OpenF1 that is a state stream (weather, track
+        status) without the timing data it was recorded with: OpenF1 has its own.
+        """
+        if origin in (OPENF1, F1TV) or stream_name not in stream_clock.CLOCKED_STREAMS:
+            return True
+        return stream_name in stream_clock.SAMPLED_STREAMS or self._clock_origin() != OPENF1
+
+    def _on_clock(self, origin: str, stream_name: str, data: Any) -> Any:
+        """``data`` moved onto the store's clock when it came from an origin with another one."""
+        if stream_name not in stream_clock.CLOCKED_STREAMS or not isinstance(data, list):
+            return data
+        if stream_name == "timing_data":
+            self._clock = origin
+            return data
+        clock = self._clock_origin()
+        if OPENF1 not in (origin, clock) or origin == clock or origin == F1TV:
+            return data
+        seconds = self._shift_to_openf1(data) if clock == OPENF1 else self._shift_from_openf1()
+        if seconds is None:
+            raise DataNotAvailableError(
+                year=self.year, gp=self.identifier, session=self.session_name, source=origin,
+                reason=f"{stream_name} cannot be aligned with this session's timing data",
+            )
+        logger.info("%s %s: %s from %s moved %.1f s onto the %s clock",
+                    self.year, self.event_name, stream_name, origin, seconds, clock)
+        return stream_clock.shift(data, seconds, drop_early=stream_name in stream_clock.SAMPLED_STREAMS)
+
+    def _shift_to_openf1(self, samples: List[Dict[str, Any]]) -> Optional[float]:
+        """Seconds from a sampled stream's own clock to OpenF1's, by the samples' UTC."""
+        start = stream_clock.scheduled_start(self.session_info())
+        zero = stream_clock.utc_origin(samples)
+        if start is None or zero is None:
+            return None
+        return zero - (start - ORIGIN_BEFORE_START).timestamp()
+
+    def _shift_from_openf1(self) -> Optional[float]:
+        """Seconds from OpenF1's clock to this store's, by the laps both sources timed."""
+        if self._openf1_shift is None:
+            def load() -> Any:
+                return self._fetch_stream("TimingData.jsonStream")
+
+            other = self._stored(OPENF1, "timing_data", big=False)
+            if other is None:
+                other = self._ask(OPENF1, "timing_data", load, big=False)
+            self._openf1_shift = stream_clock.offset_between(self.timing_data(), other)
+        return self._openf1_shift
 
     @staticmethod
     def _backfill_redis(cache: Any, redis_key: Optional[str], data: Any) -> None:
@@ -417,6 +472,7 @@ class SessionDataStore:
     def weather_data(self) -> List[Dict[str, Any]]:
         """Parsed WeatherData.jsonStream entries."""
         if self._derived_bundle is not None and "weather" in self._derived_bundle:
+            note_origin(self.source, *self._bundle_origins)
             return self._derived_bundle["weather"]
         return self._cached(
             "weather_data", lambda: self._fetch_stream("WeatherData.jsonStream")
@@ -446,6 +502,7 @@ class SessionDataStore:
 
     def _upstream_driver_list(self) -> Dict[str, Dict[str, Any]]:
         if self._derived_bundle is not None and "driver_list" in self._derived_bundle:
+            note_origin(self.source, *self._bundle_origins)
             return self._derived_bundle["driver_list"]
 
         def _load() -> Dict[str, Dict[str, Any]]:
@@ -517,6 +574,10 @@ class SessionDataStore:
             info = self.session_info()
         except (DataNotAvailableError, UpstreamUnavailableError):
             return None
+        return self._start_from(info)
+
+    @staticmethod
+    def _start_from(info: Any) -> Optional[float]:
         if not isinstance(info, dict):
             return None
         start_date = info.get("StartDate")
@@ -539,7 +600,14 @@ class SessionDataStore:
         """
         if self.year < datetime.utcnow().year:
             return True
-        start = self._session_start_utc()
+        return self._finished(self._session_start_utc())
+
+    def _is_complete(self, session_info: Any) -> bool:
+        """:meth:`is_session_complete` from a SessionInfo payload that is not cached yet."""
+        return self.year < datetime.utcnow().year or self._finished(self._start_from(session_info))
+
+    @staticmethod
+    def _finished(start: Optional[float]) -> bool:
         if start is None:
             return False
         return (datetime.utcnow().timestamp() - start) > _SESSION_COMPLETE_AFTER_SECONDS
@@ -556,28 +624,33 @@ class SessionDataStore:
         live session it falls back to lazy per-key compute (today's behaviour).
         """
         if self._derived_bundle is not None and key in self._derived_bundle:
+            note_origin(self.source, *self._bundle_origins)
             return self._derived_bundle[key]
 
         if not self._bundle_checked:
             self._bundle_checked = True
-            loaded = get_session_bundle(
-                self.year, self.round_nr, self.session_name, source=self.source
-            )
-            if loaded is None and self._livetiming_locked and self.openf1_source:
+            for origin in read_order():
                 loaded = get_session_bundle(
-                    self.year, self.round_nr, self.session_name, source=self.openf1_source
+                    self.year, self.round_nr, self.session_name, source=tag(origin, self.source or "")
                 )
-            if loaded is not None:
-                self._derived_bundle = loaded
-            elif self.is_session_complete():
-                self._build_and_persist_bundle()
+                # Its lap times are session times too: useless on another clock.
+                if loaded is not None and loaded.get("clock", origin) == self._clock_origin():
+                    self._derived_bundle = loaded
+                    self._bundle_origins = {origin}
+                    break
+            else:
+                if self.is_session_complete():
+                    self._build_and_persist_bundle()
             if self._derived_bundle is not None and key in self._derived_bundle:
+                note_origin(self.source, *self._bundle_origins)
                 return self._derived_bundle[key]
 
         if self._derived_bundle is None:
             self._derived_bundle = {}
         if key not in self._derived_bundle:
             self._derived_bundle[key] = compute()
+        self._bundle_origins.update(self._stream_origin.values())
+        note_origin(self.source, *self._bundle_origins)
         return self._derived_bundle[key]
 
     def _build_and_persist_bundle(self) -> None:
@@ -608,14 +681,16 @@ class SessionDataStore:
         _try("stints", self._compute_stints)
         _try("weather", self.weather_data)
 
+        bundle["clock"] = self._clock_origin()
+        self._bundle_origins = set(self._stream_origin.values())
+        origin = combined_origin(self._bundle_origins)
         # Only persist when the core timing-derived data resolved; a bundle
         # without lap times would just cache emptiness for a dataless session.
-        if "lap_times" in bundle:
+        if "lap_times" in bundle and origin is not None:
             store_session_bundle(
                 self.year, self.round_nr, self.session_name, bundle,
                 meta={"event_name": self.event_name},
-                # Any stream rebuilt from OpenF1 makes the whole bundle OpenF1-derived.
-                source=self.openf1_source if self._openf1_used else self.source,
+                source=tag(origin, self.source or ""),
             )
 
     def _compute_stints(self) -> Dict[str, List[Dict[str, Any]]]:

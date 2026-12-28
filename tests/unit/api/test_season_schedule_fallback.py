@@ -16,6 +16,9 @@ from src.core.config import settings
 from src.ingestion import openf1_client, reference, static_client
 from src.repositories import season_calendars
 
+#: These tests exercise the archive client itself, which only private mode may use.
+pytestmark = pytest.mark.usefixtures("archive_open")
+
 LIVETIMING = "https://livetiming.formula1.com/static"
 OPENF1_ANY = re.compile(r"https://api\.openf1\.org/.*")
 YEAR = 2026

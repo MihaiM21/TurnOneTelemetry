@@ -26,6 +26,7 @@ from bson import BSON
 from pymongo.errors import PyMongoError
 
 from src.core.logging import get_logger
+from src.ingestion.source_policy import ARCHIVE, ARCHIVE_CLOSED_AT, origin_of, stored_filter
 from src.repositories.mongo import convert_numpy_types, get_mongo_client
 
 logger = get_logger(__name__)
@@ -44,8 +45,15 @@ def _collection():
     return get_mongo_client()[db_name][_COLLECTION]
 
 
-def _doc_id(year: int, round_nr: Any, session: str) -> str:
-    return f"{year}_{round_nr}_{session}"
+def _doc_id(year: int, round_nr: Any, session: str, source: Optional[str] = None) -> str:
+    """One document per session and origin, so a rebuild never replaces another origin's bundle.
+
+    ``source`` is a provenance tag (``source_policy.tag``); untagged and archive bundles
+    share the plain id the older documents have.
+    """
+    origin = origin_of(source)
+    suffix = "" if origin in (None, ARCHIVE) else f"@{origin}"
+    return f"{year}_{round_nr}_{session}{suffix}"
 
 
 def get_session_bundle(
@@ -53,16 +61,16 @@ def get_session_bundle(
 ) -> Optional[Dict[str, Any]]:
     """Return the stored derived bundle for a session, or ``None`` on miss.
 
-    With ``source`` (the livetiming session path) the bundle is only served when it
+    With ``source`` (a provenance tag, ``{origin}:{session path}``) the bundle is only served when it
     was written for that exact session -- see ``raw_stream_cache.get_raw_stream``.
 
     Never raises: any Mongo error is logged and treated as a miss so the caller
     recomputes from the raw streams.
     """
     try:
-        query: Dict[str, Any] = {"_id": _doc_id(year, round_nr, session)}
+        query: Dict[str, Any] = {"_id": _doc_id(year, round_nr, session, source)}
         if source is not None:
-            query["source"] = source
+            query.update(stored_filter(source, "source", "created_at"))
         doc = _collection().find_one(query, {"bundle": 1})
     except PyMongoError as exc:
         logger.debug("session_cache read skipped (%s): %s", _doc_id(year, round_nr, session), exc)
@@ -87,7 +95,7 @@ def store_session_bundle(
     exceed the size guard, the write is skipped (logged) rather than raising.
     Any Mongo error is swallowed — a cache write must never break a request.
     """
-    doc_id = _doc_id(year, round_nr, session)
+    doc_id = _doc_id(year, round_nr, session, source)
     try:
         clean_bundle = convert_numpy_types(bundle)
         document = {
@@ -159,9 +167,14 @@ def list_bundles(year: Optional[int] = None) -> list:
 
 
 def delete_bundle(doc_id: str) -> bool:
-    """Drop one session's derived bundle so it is recomputed on next read."""
+    """Drop one session's derived bundle so it is recomputed on next read.
+
+    A bundle from livetiming's archive is kept once the archive is closed: the streams
+    it would be recomputed from may not have been cached.
+    """
     try:
-        return _collection().delete_one({"_id": doc_id}).deleted_count > 0
+        return _collection().delete_one(
+            {"_id": doc_id, "created_at": {"$gte": ARCHIVE_CLOSED_AT}}).deleted_count > 0
     except PyMongoError as exc:
         logger.warning("session_cache purge failed for %s: %s", doc_id, exc)
         return False

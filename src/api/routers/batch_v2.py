@@ -31,6 +31,7 @@ from src.api.schemas.batch import (
 from src.api.schemas.common import COMMON_ERROR_RESPONSES, ErrorEnvelope
 from src.core.exceptions import public_detail
 from src.core.logging import get_logger
+from src.ingestion.source_policy import origin_scope
 from src.core.security.api_keys import verify_api_key
 from src.core.security.rate_limiting import apply_tiered_limit
 from src.repositories.plots import get_plot_data_from_mongo
@@ -75,7 +76,8 @@ def _cached_or_run(
         cached = get_plot_data_from_mongo(year, gp, session_type, data_type, version="v2")
         if cached:
             return cached["data"]
-    return generator()
+    with origin_scope():  # one per feature: each result is labelled with its own origins
+        return generator()
 
 
 def _run_one_feature(

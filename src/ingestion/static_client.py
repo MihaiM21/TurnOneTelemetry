@@ -19,7 +19,7 @@ import json
 import base64
 import zlib
 import re
-from typing import Dict, List, Optional, Any, Tuple, Union
+from typing import Dict, List, Optional, Any, Union
 from urllib.parse import urljoin
 import logging
 import os
@@ -33,6 +33,7 @@ from src.core.exceptions import (
     SessionNotFoundError,
     UpstreamUnavailableError,
 )
+from src.ingestion.source_policy import ARCHIVE, F1TV, OPENF1, note_origin, private_mode, read_order, tag
 
 # Configure logging
 logging.basicConfig(
@@ -101,8 +102,12 @@ _INDEX_FAILURES: dict = {}
 _INDEX_TTL_FAILURE_SECONDS = 60
 
 
+#: Why a request that only the F1 archive could answer fails; shown to API callers.
+ARCHIVE_CLOSED_REASON = "This data is only in Formula 1's own archive, which is closed to the public."
+
+
 def openf1_fallback_enabled() -> bool:
-    return bool(settings.openf1_fallback)
+    return OPENF1 in read_order()
 
 
 def load_from_openf1(url: str, original: LivetimingAccessError) -> Any:
@@ -115,7 +120,9 @@ def load_from_openf1(url: str, original: LivetimingAccessError) -> Any:
     if not openf1_fallback_enabled():
         raise original
     try:
-        return openf1_streams.load(url)
+        data = openf1_streams.load(url)
+        note_origin(source_token(url.rsplit("/", 1)[0]), OPENF1)
+        return data
     except openf1_streams.UnsupportedStream:
         raise original
     except DataNotAvailableError:
@@ -130,6 +137,26 @@ def clear_index_cache() -> None:
     with _INDEX_CACHE_LOCK:
         _INDEX_CACHE.clear()
         _INDEX_FAILURES.clear()
+
+
+#: Archive files by the name their parsed copy has in the raw stream cache. DriverList is
+#: cached normalised and turned back; the other JSON files are not needed by the client.
+_CACHED_FILES = {
+    "TimingData.jsonStream": "timing_data",
+    "TimingAppData.jsonStream": "timing_app_data",
+    "DriverList.json": "driver_list",
+}
+
+
+def _driver_list_file(drivers: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """The cached driver list in the shape of livetiming's ``DriverList.json``."""
+    return {
+        num: {
+            "RacingNumber": d.get("racing_number", num), "Tla": d.get("tla", num), "TeamName": d.get("team", "Unknown"),
+            "TeamColour": str(d.get("color") or "").lstrip("#"), "FullName": d.get("name", ""), "Line": d.get("line"),
+        }
+        for num, d in drivers.items()
+    }
 
 
 class F1StaticClient:
@@ -175,9 +202,20 @@ class F1StaticClient:
         if settings.f1_proxy_base_url and settings.f1_proxy_key:
             self.session.headers['X-Proxy-Key'] = settings.f1_proxy_key
 
+    def get(self, url: str, **kwargs: Any) -> requests.Response:
+        """GET a livetiming archive file. The only way this client reaches the network.
+
+        Outside ``F1TV_PRIVATE_MODE`` it raises :class:`LivetimingAccessError` without
+        sending anything: the archive needs an F1 TV token, and the f1-proxy Worker would
+        attach one, so the refusal has to happen before the request.
+        """
+        if not private_mode():
+            raise LivetimingAccessError(reason=ARCHIVE_CLOSED_REASON)
+        return self.session.get(url, timeout=self.DEFAULT_TIMEOUT, **kwargs)
+
     def _get_checked(self, url: str, **kwargs: Any) -> requests.Response:
         """GET ``url``; auth/proxy failures and other non-2xx raise clearly."""
-        response = self.session.get(url, timeout=self.DEFAULT_TIMEOUT, **kwargs)
+        response = self.get(url, **kwargs)
         raise_for_livetiming_access(response, url)
         response.raise_for_status()
         return response
@@ -285,7 +323,7 @@ class F1StaticClient:
                 index = self._fetch_season_index_uncached(year)
                 ttl = _INDEX_TTL_PAST_SECONDS if int(year) < time.gmtime().tm_year else _INDEX_TTL_CURRENT_SECONDS
             except LivetimingAccessError as exc:
-                index = self._season_index_from_openf1(year, exc)
+                index = self._season_index_without_archive(year, exc)
                 ttl = _INDEX_TTL_FALLBACK_SECONDS
         except UpstreamUnavailableError as exc:
             with _INDEX_CACHE_LOCK:
@@ -297,53 +335,86 @@ class F1StaticClient:
         return index
 
     @staticmethod
-    def _season_index_from_openf1(year: int, original: LivetimingAccessError) -> Dict[str, Any]:
-        from src.ingestion import openf1_client
+    def _season_index_without_archive(year: int, original: LivetimingAccessError) -> Dict[str, Any]:
+        """The season index from OpenF1, else from the committed calendar.
 
-        if not openf1_fallback_enabled() or int(year) < openf1_client.MIN_YEAR:
-            raise original
-        try:
-            index = openf1_client.build_index(year)
-        except (DataNotAvailableError, UpstreamUnavailableError) as exc:
-            raise UpstreamUnavailableError(
-                source="livetiming", reason=f"{original.reason}; OpenF1 index failed: {exc}"
-            ) from exc
-        logger.warning("livetiming refused the %s index (%s); serving it from OpenF1", year, original.reason)
-        return index
+        OpenF1 starts in 2023. The committed calendars hold livetiming's own session paths,
+        which is what finds the data cached while the archive was open.
+        """
+        from src.ingestion import calendar, openf1_client
+
+        reason = original.reason
+        if openf1_fallback_enabled() and int(year) >= openf1_client.MIN_YEAR:
+            try:
+                index = openf1_client.build_index(year)
+                logger.info("Season index %s comes from OpenF1", year)
+                return index
+            except (DataNotAvailableError, UpstreamUnavailableError) as exc:
+                reason = f"{reason}; OpenF1 index failed: {exc}"
+        # In private mode the refusal itself matters (an expired token, a wrong key).
+        index = None if private_mode() else calendar.snapshot_index(year)
+        if index is not None:
+            logger.info("Season index %s comes from the committed calendar", year)
+            return index
+        raise LivetimingAccessError(reason=reason) from original
 
     def livetiming_locked(self, year: int) -> bool:
-        """True while ``year``'s cached index came from OpenF1 -- livetiming refused it.
+        """True while livetiming itself will not serve ``year``: always, outside private mode.
 
-        Lets callers go straight to OpenF1 instead of collecting a 401 per stream.
+        In private mode it is known from the cached season index, which lets callers go
+        straight to OpenF1 instead of collecting a 401 per stream.
         """
+        if not private_mode():
+            return True
         with _INDEX_CACHE_LOCK:
             hit = _INDEX_CACHE.get((self.BASE_URL, int(year)))
-        return bool(hit and hit[0] > time.time() and hit[1].get("_source") == "openf1")
+        return bool(hit and hit[0] > time.time() and hit[1].get("_source"))
 
-    def _locked_for(self, url: str) -> bool:
+    def _without_request(self, url: str) -> Optional[Any]:
+        """``url`` from the cached archive or OpenF1, or ``None`` to ask livetiming.
+
+        In private mode livetiming comes first, unless the season is known to be locked.
+        """
         from src.ingestion.openf1_client import session_path_from_url
 
         path = session_path_from_url(url)
-        return bool(path and openf1_fallback_enabled() and self.livetiming_locked(int(path[:4])))
-
-    def _openf1_or_none(self, url: str) -> Optional[Any]:
-        """OpenF1 data for ``url`` when its season is known to be locked, else ``None``."""
-        if not self._locked_for(url):
+        if not path or not self.livetiming_locked(int(path[:4])):
+            return None
+        cached = self._from_cached_archive(url)
+        if cached is not None:
+            return cached
+        if not openf1_fallback_enabled():
             return None
         try:
-            return load_from_openf1(url, LivetimingAccessError(reason=f"{url}: archive locked"))
+            return load_from_openf1(url, LivetimingAccessError(reason=ARCHIVE_CLOSED_REASON))
         except LivetimingAccessError:
             return None
 
+    @staticmethod
+    def _from_cached_archive(url: str) -> Optional[Any]:
+        """A file cached while the archive was open, as the parsers here return it."""
+        from src.repositories.raw_stream_cache import find_raw_stream
+
+        folder, _, filename = url.rpartition("/")
+        stream, source = _CACHED_FILES.get(filename), source_token(folder)
+        if ARCHIVE not in read_order() or stream is None or source is None:
+            return None
+        data = find_raw_stream(tag(ARCHIVE, source), stream)
+        if data is None:
+            return None
+        note_origin(source, ARCHIVE)
+        return _driver_list_file(data) if stream == "driver_list" else data
+
     def fetch_json(self, url: str) -> Any:
-        """GET a livetiming ``.json`` file (BOM-decoded), with the OpenF1 fallback."""
-        cached = self._openf1_or_none(url)
+        """A livetiming ``.json`` file (BOM-decoded), from the best origin allowed."""
+        cached = self._without_request(url)
         if cached is not None:
             return cached
         try:
             response = self._get_checked(url)
         except LivetimingAccessError as exc:
             return load_from_openf1(url, exc)
+        note_origin(source_token(url.rsplit("/", 1)[0]), F1TV)
         return json.loads(response.content.decode('utf-8-sig'))
 
     def _fetch_season_index_uncached(self, year: int) -> Dict[str, Any]:
@@ -351,7 +422,7 @@ class F1StaticClient:
         logger.info(f"Fetching season index: {url}")
 
         try:
-            response = self.session.get(url, timeout=self.DEFAULT_TIMEOUT)
+            response = self.get(url)
         except requests.RequestException as exc:
             logger.exception("Network failure fetching season index for %s", year)
             raise UpstreamUnavailableError(
@@ -544,9 +615,11 @@ class F1StaticClient:
 
     def _attempt_standings_endpoints(self, candidate_urls: List[str]) -> Dict[str, Any]:
         last_reason = "no candidate endpoint returned standings"
+        if not private_mode():
+            candidate_urls, last_reason = [], ARCHIVE_CLOSED_REASON
         for url in candidate_urls:
             try:
-                resp = self.session.get(url, timeout=self.DEFAULT_TIMEOUT)
+                resp = self.get(url)
             except requests.RequestException as exc:
                 last_reason = f"network failure on {url}: {exc}"
                 continue
@@ -605,7 +678,7 @@ class F1StaticClient:
         """
         logger.info(f"Fetching and parsing jsonStream: {url}")
         if fallback:
-            cached = self._openf1_or_none(url)
+            cached = self._without_request(url)
             if cached is not None:
                 return cached
         try:
@@ -614,6 +687,7 @@ class F1StaticClient:
             if not fallback:
                 raise
             return load_from_openf1(url, exc)
+        note_origin(source_token(url.rsplit("/", 1)[0]), F1TV)
         
         parsed_entries = []
         buffer = ""
@@ -672,7 +746,7 @@ class F1StaticClient:
         """
         logger.info(f"Fetching and parsing jsonStream (line-by-line): {url}")
         if fallback:
-            cached = self._openf1_or_none(url)
+            cached = self._without_request(url)
             if cached is not None:
                 return cached
         try:
@@ -681,6 +755,7 @@ class F1StaticClient:
             if not fallback:
                 raise
             return load_from_openf1(url, exc)
+        note_origin(source_token(url.rsplit("/", 1)[0]), F1TV)
 
         # Decode with UTF-8 BOM handling
         content = response.content.decode('utf-8-sig')
@@ -762,7 +837,7 @@ class F1StaticClient:
         """
         logger.info(f"Fetching and parsing compressed stream: {url}")
         if fallback:
-            cached = self._openf1_or_none(url)
+            cached = self._without_request(url)
             if cached is not None:
                 return cached
         try:
@@ -771,6 +846,7 @@ class F1StaticClient:
             if not fallback:
                 raise
             return load_from_openf1(url, exc)
+        note_origin(source_token(url.rsplit("/", 1)[0]), F1TV)
 
         # Handle UTF-8 BOM and normalize line endings
         content = response.content.decode('utf-8-sig')

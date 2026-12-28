@@ -19,6 +19,7 @@ from src.core.exceptions import (
     UpstreamUnavailableError,
 )
 from src.core.logging import get_logger
+from src.ingestion.source_policy import note_origin, origin_scope
 from src.repositories.plots import get_plot_data_from_mongo
 from src.repositories.result_validity import compute_revision
 
@@ -29,6 +30,9 @@ logger = get_logger(__name__)
 # session doesn't exist, the other source won't have it either; fall through
 # to a 404 instead of wasting a second call.
 _FALLBACK_TRIGGERS = (DataNotAvailableError, UpstreamUnavailableError)
+
+
+_ORIGINS_SUFFIX = ":origins"
 
 
 def cached_or_generate(
@@ -73,6 +77,8 @@ def cached_or_generate(
             hit = cache.get_json(redis_key)
             if hit is not None:
                 _record("redis")
+                for source, origins in (cache.get_json(redis_key + _ORIGINS_SUFFIX) or {}).items():
+                    note_origin(source, *origins)
                 return hit
     except Exception as exc:
         logger.debug("Redis lookup skipped: %s", exc)
@@ -90,10 +96,13 @@ def cached_or_generate(
 
     # Tier 3: Generate (callers are responsible for persisting to Mongo).
     _record("miss")
-    result = generator()
+    with origin_scope() as used:
+        result = generator()
     if cache is not None and redis_key is not None and getattr(cache, "enabled", False) and result is not None:
         try:
             cache.set_json(redis_key, result)
+            # Kept next to the payload: the backfill may store this result later.
+            cache.set_json(redis_key + _ORIGINS_SUFFIX, {s: sorted(o) for s, o in used.items()})
         except Exception:
             pass
     return result

@@ -3,6 +3,7 @@ Helper functions to integrate MongoDB storage with F1 telemetry plot generation
 """
 
 from src.ingestion.calendar import COUNTRY_CODES as _COUNTRY_CODES, country_code_from_event_name
+from src.ingestion.source_policy import origins_used
 from src.repositories.mongo import MongoDBManager, convert_numpy_types
 from src.repositories.result_validity import mark_copied_sessions
 from src.core.exceptions import (
@@ -317,6 +318,7 @@ def store_data_dict_to_mongo(year: int, round_nr: int, session_name: str,
             time=session_time,
             year=year,
             source=source,
+            origins=origins_used(source),
         )
 
         return success

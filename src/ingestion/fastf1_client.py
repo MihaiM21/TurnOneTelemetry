@@ -7,8 +7,33 @@ from src.core.exceptions import (
     UpstreamUnavailableError,
 )
 from src.core.logging import get_logger
+from src.ingestion.source_policy import private_mode
 
 logger = get_logger(__name__)
+
+
+def _block_f1tv_sign_in() -> bool:
+    """Keep FastF1 (3.9+) from fetching with an F1 TV account. Returns whether it can.
+
+    It signs in by itself when it finds ``F1_USERNAME`` / ``F1_PASSWORD`` or a token an
+    earlier sign-in stored, and V1 results are public. Without a token it asks
+    livetiming anonymously and reports the refusal like any other missing data.
+    """
+    try:
+        from fastf1.exceptions import F1AuthError
+        from fastf1.internals.f1account import token_manager
+    except ImportError:  # older versions cannot sign in for archive files
+        return False
+
+    def refuse(*_args, **_kwargs):
+        raise F1AuthError("F1 TV sign-in is disabled: V1 results are public")
+
+    token_manager.get = refuse
+    return True
+
+
+if not private_mode():
+    _block_f1tv_sign_in()
 
 _FASTF1_SESSION_NAMES = {
     'SQ': 'Sprint Qualifying',
