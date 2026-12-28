@@ -2,6 +2,28 @@
 
 <!-- version list -->
 
+## v1.9.1 (2026-12-28)
+
+### Bug Fixes
+
+- Race gaps, undercuts, corner duel, weather dropouts and team colours
+  ([`276a59a`](https://github.com/MihaiM21/TurnOneTelemetry/commit/276a59af4941c98a99d0ba5ae729fb69308154f6))
+
+- Refuse stored results that are outdated or belong to another event
+  ([`324202e`](https://github.com/MihaiM21/TurnOneTelemetry/commit/324202eacc91c9fad3cad05f07409a5f0ac3554f))
+
+- Season endpoints survive Jolpica's rate limit
+  ([`c8f6e10`](https://github.com/MihaiM21/TurnOneTelemetry/commit/c8f6e100987b57ce8729e3d9b4b229deba0c917f))
+
+- Session times before a clock change, and practice numbers
+  ([`94fee7b`](https://github.com/MihaiM21/TurnOneTelemetry/commit/94fee7b655b0bbd675ce1535e9b0fc21acbf0a7b))
+
+### Performance Improvements
+
+- Decode big telemetry streams without freezing the server
+  ([`c0a6b36`](https://github.com/MihaiM21/TurnOneTelemetry/commit/c0a6b36ef8ebec2fa5e5f87148ff4000c874673f))
+
+
 ## v1.9.0 (2026-12-22)
 
 ### Bug Fixes
